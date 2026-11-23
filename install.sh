@@ -166,10 +166,31 @@ print(ids[0] if len(ids) == 1 else "")
   indicator_edit check
 fi
 
-mkdir -p "$dest/i18n" "$dest/scripts"
-cp "$src/manifest.json" "$src/Service.qml" "$src/BarWidget.qml" "$src/ClipIcon.qml" "$src/LICENSE" "$dest/"
-cp "$src"/i18n/*.json "$dest/i18n/"
-install -m 755 "$src/scripts/record.sh" "$dest/scripts/record.sh"
+# Run from a checkout that is itself the installed folder (cloned straight
+# into the plugins directory), there is nothing to copy; just make sure every
+# runtime file is there, is no symlink, and is owned and writable only by you.
+if [[ $src -ef $dest ]]; then
+  catalogs=("$dest"/i18n/*.json)
+  for f in . i18n scripts indicator manifest.json Service.qml BarWidget.qml ClipIcon.qml LICENSE \
+      "${catalogs[@]#"$dest/"}" scripts/record.sh indicator/AudioClip.qml; do
+    p="$dest/$f"
+    if [[ $f == . || $f == i18n || $f == scripts || $f == indicator ]]; then
+      kind=directory; [[ -d $p ]] && ok=1 || ok=0
+    else
+      kind="regular file"; [[ -f $p && -r $p ]] && ok=1 || ok=0
+    fi
+    read -r owner perms < <(stat -c '%u %a' -- "$p" 2>/dev/null || echo "- 0")
+    if [[ -L $p || $ok != 1 || $owner != "$(id -u)" ]] || (( 8#$perms & 8#022 )); then
+      echo "Refusing to install: $p must be a $kind owned by you and writable only by you" >&2
+      exit 1
+    fi
+  done
+else
+  mkdir -p "$dest/i18n" "$dest/scripts"
+  cp "$src/manifest.json" "$src/Service.qml" "$src/BarWidget.qml" "$src/ClipIcon.qml" "$src/LICENSE" "$dest/"
+  cp "$src"/i18n/*.json "$dest/i18n/"
+  install -m 755 "$src/scripts/record.sh" "$dest/scripts/record.sh"
+fi
 
 # A first install is a new folder the shell may not have scanned yet.
 omarchy-shell shell rescanPlugins >/dev/null
