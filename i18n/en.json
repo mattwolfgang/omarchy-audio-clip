@@ -1,0 +1,16 @@
+{
+  "tooltip.start": "Record an audio clip\nRight click: open clips folder",
+  "tooltip.stop": "Stop recording (%1)",
+  "notify.saved": "Audio clip saved",
+  "notify.savedBody": "%1 · %2",
+  "notify.limit": "Stopped at the %1 limit",
+  "notify.failed": "Audio clip not recorded",
+  "action.play": "Play",
+  "action.folder": "Show folder",
+  "error.noRecorder": "pw-record was not found. Install pipewire to record.",
+  "error.folder": "The clips folder could not be created or is not usable.",
+  "error.empty": "No audio was captured. Check that a microphone is connected and not muted.",
+  "error.generic": "The recorder could not start.",
+  "notify.unchecked": "Audio clip saved, but not checked",
+  "notify.forced": "The recorder had to be stopped forcibly, so the clip may be incomplete."
+}

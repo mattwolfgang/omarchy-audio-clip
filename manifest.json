@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.mattwolfgang.audio-clip-recorder",
+  "name": "Audio Clip Recorder",
+  "version": "1.0.0",
+  "author": "Matt Wolfgang",
+  "license": "MIT",
+  "description": "A bar button and keybinding that start and stop recording an audio clip from your microphone. Clips are saved as WAV files in ~/Music/Clips, with the elapsed time shown in the bar while recording.",
+  "kinds": [
+    "service",
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "service": "Service.qml",
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Audio Clip Recorder",
+    "description": "Click to start and stop recording an audio clip from your microphone",
+    "category": "Media",
+    "allowMultiple": false,
+    "defaultSection": "center"
+  },
+  "homepage": "https://github.com/mattwolfgang/omarchy-audio-clip"
+}
