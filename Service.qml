@@ -50,7 +50,12 @@ Item {
   // The indicators group (if the AudioClip indicator is in it) cannot reach
   // this service directly; tell it to ask again whenever recording starts or
   // stops, as Omarchy's screen recorder does for its own indicator.
-  onRecordingChanged: Quickshell.execDetached(["timeout", "-k", "1", "5", "omarchy-shell", "-q", "omarchy.indicators", "refresh"])
+  // The indicator answers on its own IPC name; omarchy.indicators is still
+  // refreshed for a clone set up by an older install.sh.
+  onRecordingChanged: {
+    Quickshell.execDetached(["timeout", "-k", "1", "5", "omarchy-shell", "-q", "audio-clip-recorder.indicator", "refresh"])
+    Quickshell.execDetached(["timeout", "-k", "1", "5", "omarchy-shell", "-q", "omarchy.indicators", "refresh"])
+  }
 
   function start() {
     // Also wait for the last clip's check, which reads that clip's details.

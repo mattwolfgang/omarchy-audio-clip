@@ -6,12 +6,13 @@
 #                                    the screen recording button is), left of
 #                                    the clock
 #   ./install.sh --section right     or any other `omarchy bar put` placement
-#   ./install.sh --indicator         join the indicators group instead (screen
+#   ./install.sh --indicator         sit with the indicators group instead (screen
 #                                    recording, stay awake, ...): shown grayed
 #                                    out on hover while idle. Needs a clone of
 #                                    omarchy.indicators (`omarchy plugin clone
-#                                    omarchy.indicators`); the standalone button
-#                                    comes off the bar.
+#                                    omarchy.indicators`), which then holds only
+#                                    the recorder, beside the built-in group; the
+#                                    standalone button comes off the bar.
 set -euo pipefail
 umask 022
 
@@ -31,7 +32,7 @@ import json, os, re, stat, sys, tempfile
 
 mode, cdir, indicator_src, plugin_id, shell_json = sys.argv[1:6]
 clone_id = os.path.basename(cdir)
-NAME, AFTER = "AudioClip", "ScreenRecording"
+NAME, AFTER, SOURCE = "AudioClip", "ScreenRecording", "omarchy.indicators"
 
 def fail(message):
     sys.exit("install.sh --indicator: " + message)
@@ -64,13 +65,6 @@ def write_atomic(path, text, mode):
         os.unlink(tmp)
         raise
 
-def insert_after(items, name, after):
-    items = list(items)
-    if name in items:
-        return items
-    items.insert(items.index(after) + 1 if after in items else len(items), name)
-    return items
-
 check_owned(cdir, "dir")
 check_owned(os.path.join(cdir, "indicators"), "dir")
 qml_path = os.path.join(cdir, "Indicators.qml")
@@ -81,22 +75,24 @@ target = os.path.join(cdir, "indicators", NAME + ".qml")
 if os.path.lexists(target):
     check_owned(target, "file")
 
-# The widget's default list, edited as text so every other entry stays as
-# it is: AudioClip goes right after "ScreenRecording", or else at the end.
+# Omarchy gives a clone none of the first-party services (idle, notifications,
+# night light, remote session), so its stay awake, do not disturb and night
+# light toggles do nothing. The built-in group stays on the bar for those, and
+# the clone shows only AudioClip, beside it. Both are edited as text, so the
+# rest of the file stays as it is.
 qml = read(qml_path)
 m = re.search(r"defaultIndicatorEntries: \[([^\]]*)\]", qml)
-if not m:
-    fail("could not find defaultIndicatorEntries in " + qml_path + "; add \"" + NAME + "\" to it by hand")
-entries = m.group(1)
-if '"%s"' % NAME not in entries:
-    after = '"%s"' % AFTER
-    if after in entries:
-        entries = entries.replace(after, after + ', "%s"' % NAME, 1)
-    elif entries.strip():
-        entries = entries.rstrip() + ', "%s" ' % NAME
-    else:
-        fail("the default indicator list in " + qml_path + " is empty; add \"" + NAME + "\" to it by hand")
-    qml = qml[:m.start(1)] + entries + qml[m.end(1):]
+if not m or not re.fullmatch(r'\s*("[A-Za-z][A-Za-z0-9_]*"\s*,\s*)*("[A-Za-z][A-Za-z0-9_]*"\s*)?', m.group(1)):
+    fail("could not find a plain defaultIndicatorEntries list in " + qml_path)
+qml = qml[:m.start(1)] + ' "%s" ' % NAME + qml[m.end(1):]
+# Two IPC handlers named omarchy.indicators reach only the first, so the
+# built-in's screen recording indicator could stop refreshing. The clone
+# answers on its own id instead.
+own_target = 'target: "%s"' % clone_id
+if own_target not in qml:
+    if qml.count('target: "omarchy.indicators"') != 1:
+        fail("could not find the IPC target in " + qml_path)
+    qml = qml.replace('target: "omarchy.indicators"', own_target)
 
 # The options its settings offer.
 manifest = json.loads(read(manifest_path))
@@ -109,25 +105,53 @@ for field in manifest.get("barWidget", {}).get("schema", []):
             options.insert(at, {"value": NAME, "label": "Audio clip",
                                 "description": "Audio Clip Recorder: record a clip from the microphone"})
 
-# shell.json: an explicit list (items, or the older indicators) gets the new
-# indicator; the plugin stays enabled through the plugins list; and the
-# standalone button comes off the bar.
+# shell.json: the built-in group goes back on the bar, just before each
+# placement of the clone, taking over that placement's settings (the clone's
+# own list would show the broken toggles); the clone keeps no list, so it
+# shows AudioClip alone and Omarchy's restore of the built-in (which copies
+# the clone's entry) shows them all again; the plugin stays enabled through
+# the plugins list; and the standalone button comes off the bar.
 if not os.path.lexists(shell_json):
     fail(shell_json + " is missing; run 'omarchy refresh shell' or place any widget on the bar first")
 check_owned(shell_json, "file")
 config = json.loads(read(shell_json))
 if True:
     layout = config.get("bar", {}).get("layout", {})
+    if not isinstance(layout, dict):
+        fail("bar.layout in " + shell_json + " is not an object")
+    def entry_id(e):
+        return e.get("id") if isinstance(e, dict) else e
+    source_placed = any(entry_id(e) == SOURCE for items in layout.values()
+                        if isinstance(items, list) for e in items)
+    clone_placed = False
     for section, items in list(layout.items()):
         if not isinstance(items, list):
             continue
+        out = []
         for e in items:
-            if isinstance(e, dict) and e.get("id") == clone_id:
+            if entry_id(e) == plugin_id:
+                continue
+            if entry_id(e) == clone_id:
+                clone_placed = True
+                if not isinstance(e, dict):
+                    e = {"id": clone_id}
+                if not source_placed:
+                    builtin = {k: v for k, v in e.items() if k != "id"}
+                    for key in ("items", "indicators"):
+                        if isinstance(builtin.get(key), list):
+                            builtin[key] = [x for x in builtin[key] if entry_id(x) != NAME]
+                            if not builtin[key]:
+                                del builtin[key]
+                    out.append(dict({"id": SOURCE}, **builtin))
                 for key in ("items", "indicators"):
-                    if isinstance(e.get(key), list) and e[key]:
-                        e[key] = insert_after(e[key], NAME, AFTER)
-        layout[section] = [e for e in items
-                           if not ((isinstance(e, dict) and e.get("id") == plugin_id) or e == plugin_id)]
+                    e.pop(key, None)
+            out.append(e)
+        layout[section] = out
+    if not clone_placed:
+        fail(clone_id + " is not on the bar; place it with 'omarchy bar put " + clone_id + "' first")
+    disabled = config.get("disabledPlugins")
+    if isinstance(disabled, list) and SOURCE in disabled:
+        disabled.remove(SOURCE)
     plugins = config.setdefault("plugins", [])
     if not isinstance(plugins, list):
         fail("plugins in " + shell_json + " is not a list")

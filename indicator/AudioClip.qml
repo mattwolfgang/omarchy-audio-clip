@@ -72,6 +72,21 @@ BarIndicator {
 
   Component.onCompleted: refresh()
 
+  // The recorder's refresh call. The clone shares no IPC name with the
+  // built-in indicators (two handlers for one name reach only the first), so
+  // this indicator has its own. Only the first instance's handler answers;
+  // it refreshes every monitor's copy of the clone, as the built-in does.
+  ShellIpc {
+    target: "audio-clip-recorder.indicator"
+
+    function refresh(): void {
+      if (root.indicatorHost && typeof root.indicatorHost.broadcast === "function")
+        root.indicatorHost.broadcast("refresh")
+      else
+        root.refresh()
+    }
+  }
+
   Connections {
     target: root.indicatorHost
     ignoreUnknownSignals: true

@@ -33,7 +33,7 @@ From a checkout, `./install.sh` copies the plugin into `~/.config/omarchy/plugin
 
 ### In the indicators group instead
 
-The recorder can also sit in the bar's indicators group, beside screen recording, stay awake and do not disturb: grayed out and shown only when you hover that part of the bar while idle, and always shown, red and with the elapsed time, while recording.
+The recorder can also sit with the bar's indicators group, right after screen recording, stay awake and do not disturb: grayed out and shown only when you hover that part of the bar while idle, and always shown, red and with the elapsed time, while recording.
 
 Omarchy's indicators group loads only its own packaged indicators, so this needs your own clone of it:
 
@@ -42,13 +42,13 @@ omarchy plugin clone omarchy.indicators   # once; switches the bar to <you>.indi
 ./install.sh --indicator
 ```
 
-`--indicator` copies `indicator/AudioClip.qml` into the clone's `indicators/` folder and lists it right after `ScreenRecording`. It takes the standalone button off the bar and keeps the plugin enabled through the top-level `plugins` list in `shell.json`. Left click starts and stops a recording; right click opens the clips folder.
+Omarchy gives a clone none of its own services (idle, notifications, night light, remote session), so in a clone the stay awake, do not disturb and night light toggles do nothing. `--indicator` therefore puts the built-in `omarchy.indicators` back on the bar, just before the clone, and turns the clone into a group of one: it copies `indicator/AudioClip.qml` into the clone's `indicators/` folder and sets the clone's default list to just `"AudioClip"`. It takes the standalone button off the bar and keeps the plugin enabled through the top-level `plugins` list in `shell.json`. Left click starts and stops a recording; right click opens the clips folder.
 
-Omarchy lets a plugin reach only its own service, and the indicator belongs to the indicators widget. So, like Omarchy's screen recording indicator, it asks the recorder for its state over IPC (`omarchy-shell audio-clip-recorder state`), and the recorder asks the indicators to refresh (`omarchy-shell omarchy.indicators refresh`) whenever it starts or stops. The indicator does not poll for the state.
+Omarchy lets a plugin reach only its own service, and the indicator belongs to the indicators widget. So, like Omarchy's screen recording indicator, it asks the recorder for its state over IPC (`omarchy-shell audio-clip-recorder state`), and the recorder asks it to refresh (`omarchy-shell audio-clip-recorder.indicator refresh`) whenever it starts or stops. The indicator does not poll for the state. Omarchy delivers an IPC call to only the first handler with that name, so `--indicator` also renames the clone's own IPC target from `omarchy.indicators` to the clone's id. Otherwise the clone could take the built-in's refresh calls, and its screen recording indicator would stop updating.
 
-`--indicator` checks everything before it changes anything: the clone's files and `shell.json` must exist, be owned by you and be writable only by you. It then replaces each file atomically, keeping its permissions, and edits the clone's list as text, so your other entries stay as they are. To update the plugin later, run `./install.sh --indicator` again; plain `./install.sh` puts the standalone button back.
+`--indicator` checks everything before it changes anything: the clone's files and `shell.json` must exist, be owned by you and be writable only by you. It then replaces each file atomically, keeping its permissions, and edits the clone's files as text, so the rest stays as it is. To update the plugin later, run `./install.sh --indicator` again; plain `./install.sh` puts the standalone button back.
 
-A clone no longer follows Omarchy's updates to the indicators widget. To go back: `omarchy plugin enable omarchy.indicators`, then `./install.sh` puts the standalone button back. To take the indicator out of the clone, delete `indicators/AudioClip.qml` from it and remove `"AudioClip"` from its `defaultIndicatorEntries`.
+To go back: `omarchy plugin enable omarchy.indicators` takes the clone off the bar, then `./install.sh` puts the standalone button back.
 
 ### Keybinding
 
@@ -87,7 +87,7 @@ The recording comes from the default input device, the one selected in Omarchy's
 omarchy plugin remove io.github.mattwolfgang.audio-clip-recorder
 ```
 
-Then delete the keybinding line, if you added it. If you used `--indicator`, also take the indicator out of your clone (see above), or it fails to load. Your clips stay where they are.
+Then delete the keybinding line, if you added it. If you used `--indicator`, also take your clone off the bar (`omarchy plugin enable omarchy.indicators`), or its indicator fails to load. Your clips stay where they are.
 
 ## Development
 
