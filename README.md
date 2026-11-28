@@ -33,22 +33,22 @@ From a checkout, `./install.sh` copies the plugin into `~/.config/omarchy/plugin
 
 ### In the indicators group instead
 
-The recorder can also sit with the bar's indicators group, right after screen recording, stay awake and do not disturb: grayed out and shown only when you hover that part of the bar while idle, and always shown, red and with the elapsed time, while recording.
+The recorder can also sit inside the bar's indicators group, right after screen recording, stay awake and do not disturb: grayed out and shown only when you hover the indicators while idle, and always shown, red and with the elapsed time, while recording.
 
-Omarchy's indicators group loads only its own packaged indicators, so this needs your own clone of it:
+Omarchy's indicators group loads only its own packaged indicators, so this uses your own clone of it, replacing the built-in `omarchy.indicators` on the bar so every indicator shares one hover-reveal group:
 
 ```sh
 omarchy plugin clone omarchy.indicators   # once; switches the bar to <you>.indicators
 ./install.sh --indicator
 ```
 
-Omarchy gives a clone none of its own services (idle, notifications, night light, remote session), so in a clone the stay awake, do not disturb and night light toggles do nothing. `--indicator` therefore puts the built-in `omarchy.indicators` back on the bar, just before the clone, and turns the clone into a group of one: it copies `indicator/AudioClip.qml` into the clone's `indicators/` folder and sets the clone's default list to just `"AudioClip"`. It takes the standalone button off the bar and keeps the plugin enabled through the top-level `plugins` list in `shell.json`. Left click starts and stops a recording; right click opens the clips folder.
+Omarchy does not expose its internal `firstPartyServiceFor(...)` API to cloned widgets, so stock copies of `StayAwake`, `Dnd`, `NightLight`, and `RemoteSession` stop toggling inside a clone. `--indicator` therefore installs `indicator/AudioClip.qml` along with clone-compatible shims for those four indicators (`StayAwake.qml`, `Dnd.qml`, `NightLight.qml`, and `RemoteSession.qml`) that talk to Omarchy's existing IPC targets and state files (`idle`, `notifications`, `nightlight`, and `gliff-server`'s read-only probe), inserts `"AudioClip"` right after `"ScreenRecording"` in the clone's indicator list, keeps `omarchy.indicators` as the clone's IPC target (so system scripts keep refreshing it), removes the built-in `omarchy.indicators` and the standalone button from `bar.layout`, and keeps the recorder service enabled through the top-level `plugins` list in `shell.json`. Left click starts and stops a recording; right click opens the clips folder.
 
-Omarchy lets a plugin reach only its own service, and the indicator belongs to the indicators widget. So, like Omarchy's screen recording indicator, it asks the recorder for its state over IPC (`omarchy-shell audio-clip-recorder state`), and the recorder asks it to refresh (`omarchy-shell audio-clip-recorder.indicator refresh`) whenever it starts or stops. The indicator does not poll for the state. Omarchy delivers an IPC call to only the first handler with that name, so `--indicator` also renames the clone's own IPC target from `omarchy.indicators` to the clone's id. Otherwise the clone could take the built-in's refresh calls, and its screen recording indicator would stop updating.
+Omarchy lets a plugin reach only its own service, and the indicator belongs to the indicators widget. So, like Omarchy's screen recording indicator, `AudioClip` asks the recorder for its state over IPC (`omarchy-shell audio-clip-recorder state`), and the recorder asks it to refresh (`omarchy-shell audio-clip-recorder.indicator refresh`) whenever it starts or stops. None of the indicators poll while idle.
 
-`--indicator` checks everything before it changes anything: the clone's files and `shell.json` must exist, be owned by you and be writable only by you. It then replaces each file atomically, keeping its permissions, and edits the clone's files as text, so the rest stays as it is. To update the plugin later, run `./install.sh --indicator` again; plain `./install.sh` puts the standalone button back.
+`--indicator` checks everything before it changes anything: the clone's files and `shell.json` must exist, be owned by you and be writable only by you. It then replaces each file atomically, keeping its permissions, and edits the clone's files as text, so the rest stays as it is. To update the plugin later, run `./install.sh --indicator` again; plain `./install.sh` skips placing the standalone button while an indicator clone is active.
 
-To go back: `omarchy plugin enable omarchy.indicators` takes the clone off the bar, then `./install.sh` puts the standalone button back.
+A clone no longer follows Omarchy's updates to `Indicators.qml` automatically (if Omarchy updates the bar's indicators widget, remove and re-clone `omarchy.indicators`, then re-run `./install.sh --indicator`). To go back to the standalone button: `omarchy plugin enable omarchy.indicators` takes the clone off the bar, then `./install.sh` puts the standalone button back.
 
 ### Keybinding
 

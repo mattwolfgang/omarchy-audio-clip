@@ -6,19 +6,22 @@
 #                                    the screen recording button is), left of
 #                                    the clock
 #   ./install.sh --section right     or any other `omarchy bar put` placement
-#   ./install.sh --indicator         sit with the indicators group instead (screen
-#                                    recording, stay awake, ...): shown grayed
-#                                    out on hover while idle. Needs a clone of
-#                                    omarchy.indicators (`omarchy plugin clone
-#                                    omarchy.indicators`), which then holds only
-#                                    the recorder, beside the built-in group; the
-#                                    standalone button comes off the bar.
+#   ./install.sh --indicator         add AudioClip into your cloned indicators
+#                                    group (omarchy plugin clone
+#                                    omarchy.indicators), replacing the
+#                                    built-in omarchy.indicators on the bar
+#                                    with one shared hover-reveal group. Also
+#                                    installs IPC/state-file shims for Stay
+#                                    Awake, Do Not Disturb, Night Light, and
+#                                    Remote Session so every indicator works
+#                                    in the clone.
 set -euo pipefail
 umask 022
 
 src="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 id="io.github.mattwolfgang.audio-clip-recorder"
 dest="$HOME/.config/omarchy/plugins/$id"
+indicator_files=(AudioClip.qml StayAwake.qml Dnd.qml NightLight.qml RemoteSession.qml)
 
 mode=plain
 [[ ${1:-} == --indicator ]] && mode=indicator
@@ -26,13 +29,18 @@ mode=plain
 # The --indicator edits, run first with "check" (every check and every new
 # file computed, nothing written) and then with "apply".
 indicator_edit() {
-  python3 -I - "$1" "$HOME/.config/omarchy/plugins/$clone" "$src/indicator/AudioClip.qml" "$id" \
-    "$HOME/.config/omarchy/shell.json" <<'PY'
+  python3 -I - "$1" "$HOME/.config/omarchy/plugins/$clone" "$src/indicator" "$id" \
+    "$HOME/.config/omarchy/shell.json" "${OMARCHY_PATH:-/usr/share/omarchy}" <<'PY'
 import json, os, re, stat, sys, tempfile
 
-mode, cdir, indicator_src, plugin_id, shell_json = sys.argv[1:6]
+mode, cdir, indicator_dir, plugin_id, shell_json, omarchy_path = sys.argv[1:7]
 clone_id = os.path.basename(cdir)
 NAME, AFTER, SOURCE = "AudioClip", "ScreenRecording", "omarchy.indicators"
+INDICATOR_FILES = ("AudioClip.qml", "StayAwake.qml", "Dnd.qml", "NightLight.qml", "RemoteSession.qml")
+STOCK_DEFAULTS = [
+    "PasswordlessSudo", "ScreenRecording", "RemoteSession",
+    "Reminder", "NightLight", "Dnd", "StayAwake",
+]
 
 def fail(message):
     sys.exit("install.sh --indicator: " + message)
@@ -54,16 +62,40 @@ def read(path, limit=4 * 1024 * 1024):
         fail(path + " is too large")
     return data.decode()
 
-def write_atomic(path, text, mode):
+def write_atomic(path, text, file_mode):
     fd, tmp = tempfile.mkstemp(prefix=".audio-clip-", dir=os.path.dirname(path))
     try:
         with os.fdopen(fd, "w") as f:
             f.write(text)
-        os.chmod(tmp, mode)
+        os.chmod(tmp, file_mode)
         os.replace(tmp, path)
     except BaseException:
         os.unlink(tmp)
         raise
+
+def entry_id(e):
+    return e.get("id") if isinstance(e, dict) else e
+
+def insert_after(items, name, after):
+    if any(entry_id(x) == name for x in items):
+        return list(items)
+    out = list(items)
+    ids = [entry_id(x) for x in out]
+    at = ids.index(after) + 1 if after in ids else len(out)
+    out.insert(at, name)
+    return out
+
+def stock_defaults():
+    stock_qml = os.path.join(omarchy_path, "shell", "plugins", "bar", "widgets", "Indicators.qml")
+    try:
+        m = re.search(r"defaultIndicatorEntries: \[([^\]]*)\]", read(stock_qml))
+        if m:
+            found = re.findall(r'"([A-Za-z][A-Za-z0-9_]*)"', m.group(1))
+            if found:
+                return found
+    except OSError:
+        pass
+    return list(STOCK_DEFAULTS)
 
 check_owned(cdir, "dir")
 check_owned(os.path.join(cdir, "indicators"), "dir")
@@ -71,28 +103,34 @@ qml_path = os.path.join(cdir, "Indicators.qml")
 manifest_path = os.path.join(cdir, "manifest.json")
 check_owned(qml_path, "file")
 check_owned(manifest_path, "file")
-target = os.path.join(cdir, "indicators", NAME + ".qml")
-if os.path.lexists(target):
-    check_owned(target, "file")
+for fname in INDICATOR_FILES:
+    target = os.path.join(cdir, "indicators", fname)
+    if os.path.lexists(target):
+        check_owned(target, "file")
 
-# Omarchy gives a clone none of the first-party services (idle, notifications,
-# night light, remote session), so its stay awake, do not disturb and night
-# light toggles do nothing. The built-in group stays on the bar for those, and
-# the clone shows only AudioClip, beside it. Both are edited as text, so the
-# rest of the file stays as it is.
+# The clone replaces omarchy.indicators on the bar so every indicator shares
+# one hover-reveal group. Insert AudioClip right after ScreenRecording in
+# defaultIndicatorEntries (restoring the stock entries if an older install.sh
+# stripped the clone down to AudioClip alone), and keep the IPC target as
+# omarchy.indicators so system scripts (screen recording, DND, sudo, reminders)
+# keep refreshing this widget.
 qml = read(qml_path)
 m = re.search(r"defaultIndicatorEntries: \[([^\]]*)\]", qml)
 if not m or not re.fullmatch(r'\s*("[A-Za-z][A-Za-z0-9_]*"\s*,\s*)*("[A-Za-z][A-Za-z0-9_]*"\s*)?', m.group(1)):
     fail("could not find a plain defaultIndicatorEntries list in " + qml_path)
-qml = qml[:m.start(1)] + ' "%s" ' % NAME + qml[m.end(1):]
-# Two IPC handlers named omarchy.indicators reach only the first, so the
-# built-in's screen recording indicator could stop refreshing. The clone
-# answers on its own id instead.
+existing = re.findall(r'"([A-Za-z][A-Za-z0-9_]*)"', m.group(1))
+if not existing or existing == [NAME]:
+    existing = stock_defaults()
+entries = insert_after(existing, NAME, AFTER)
+formatted = " " + ", ".join('"%s"' % x for x in entries) + " "
+qml = qml[:m.start(1)] + formatted + qml[m.end(1):]
+
 own_target = 'target: "%s"' % clone_id
-if own_target not in qml:
-    if qml.count('target: "omarchy.indicators"') != 1:
+stock_target = 'target: "%s"' % SOURCE
+if stock_target not in qml:
+    if qml.count(own_target) != 1:
         fail("could not find the IPC target in " + qml_path)
-    qml = qml.replace('target: "omarchy.indicators"', own_target)
+    qml = qml.replace(own_target, stock_target)
 
 # The options its settings offer.
 manifest = json.loads(read(manifest_path))
@@ -105,67 +143,79 @@ for field in manifest.get("barWidget", {}).get("schema", []):
             options.insert(at, {"value": NAME, "label": "Audio clip",
                                 "description": "Audio Clip Recorder: record a clip from the microphone"})
 
-# shell.json: the built-in group goes back on the bar, just before each
-# placement of the clone, taking over that placement's settings (the clone's
-# own list would show the broken toggles); the clone keeps no list, so it
-# shows AudioClip alone and Omarchy's restore of the built-in (which copies
-# the clone's entry) shows them all again; the plugin stays enabled through
-# the plugins list; and the standalone button comes off the bar.
+# shell.json: replace omarchy.indicators with the clone (removing any extra
+# omarchy.indicators entry left from an older install.sh), take the standalone
+# button off the bar, and keep the plugin enabled through the top-level
+# plugins list so Service.qml keeps running.
 if not os.path.lexists(shell_json):
     fail(shell_json + " is missing; run 'omarchy refresh shell' or place any widget on the bar first")
 check_owned(shell_json, "file")
 config = json.loads(read(shell_json))
-if True:
-    layout = config.get("bar", {}).get("layout", {})
-    if not isinstance(layout, dict):
-        fail("bar.layout in " + shell_json + " is not an object")
-    def entry_id(e):
-        return e.get("id") if isinstance(e, dict) else e
-    source_placed = any(entry_id(e) == SOURCE for items in layout.values()
-                        if isinstance(items, list) for e in items)
-    clone_placed = False
-    for section, items in list(layout.items()):
-        if not isinstance(items, list):
+layout = config.get("bar", {}).get("layout", {})
+if not isinstance(layout, dict):
+    fail("bar.layout in " + shell_json + " is not an object")
+
+source_settings = None
+for items in layout.values():
+    if not isinstance(items, list):
+        continue
+    for e in items:
+        if entry_id(e) == SOURCE and isinstance(e, dict):
+            source_settings = {k: v for k, v in e.items() if k != "id"}
+            break
+    if source_settings is not None:
+        break
+
+clone_present = any(entry_id(e) == clone_id for items in layout.values()
+                    if isinstance(items, list) for e in items)
+clone_placed = False
+for section, items in list(layout.items()):
+    if not isinstance(items, list):
+        continue
+    out = []
+    for e in items:
+        eid = entry_id(e)
+        if eid == plugin_id:
             continue
-        out = []
-        for e in items:
-            if entry_id(e) == plugin_id:
+        if eid == SOURCE:
+            if clone_present:
                 continue
-            if entry_id(e) == clone_id:
-                clone_placed = True
-                if not isinstance(e, dict):
-                    e = {"id": clone_id}
-                if not source_placed:
-                    builtin = {k: v for k, v in e.items() if k != "id"}
-                    for key in ("items", "indicators"):
-                        if isinstance(builtin.get(key), list):
-                            builtin[key] = [x for x in builtin[key] if entry_id(x) != NAME]
-                            if not builtin[key]:
-                                del builtin[key]
-                    out.append(dict({"id": SOURCE}, **builtin))
-                for key in ("items", "indicators"):
-                    e.pop(key, None)
-            out.append(e)
-        layout[section] = out
-    if not clone_placed:
-        fail(clone_id + " is not on the bar; place it with 'omarchy bar put " + clone_id + "' first")
-    disabled = config.get("disabledPlugins")
-    if isinstance(disabled, list) and SOURCE in disabled:
-        disabled.remove(SOURCE)
-    plugins = config.setdefault("plugins", [])
-    if not isinstance(plugins, list):
-        fail("plugins in " + shell_json + " is not a list")
-    if not any(isinstance(p, dict) and p.get("id") == plugin_id for p in plugins):
-        plugins.append({"id": plugin_id})
+            # Clone is not on the bar yet: replace omarchy.indicators in place.
+            e = dict(e) if isinstance(e, dict) else {"id": clone_id}
+            e["id"] = clone_id
+            eid = clone_id
+        if eid == clone_id:
+            clone_placed = True
+            if not isinstance(e, dict):
+                e = {"id": clone_id}
+            if source_settings:
+                for k, v in source_settings.items():
+                    if k not in e:
+                        e[k] = v
+            for key in ("items", "indicators"):
+                if isinstance(e.get(key), list) and e[key]:
+                    e[key] = insert_after(e[key], NAME, AFTER)
+        out.append(e)
+    layout[section] = out
+
+if not clone_placed:
+    fail(clone_id + " is not on the bar; place it with 'omarchy bar put " + clone_id + "' first")
+
+plugins = config.setdefault("plugins", [])
+if not isinstance(plugins, list):
+    fail("plugins in " + shell_json + " is not a list")
+if not any(isinstance(p, dict) and p.get("id") == plugin_id for p in plugins):
+    plugins.append({"id": plugin_id})
 
 if mode == "check":
     sys.exit(0)
 
 # Each file is replaced atomically, one after another.
-write_atomic(target, read(indicator_src), 0o644)
+for fname in INDICATOR_FILES:
+    write_atomic(os.path.join(cdir, "indicators", fname), read(os.path.join(indicator_dir, fname)), 0o644)
 write_atomic(qml_path, qml, stat.S_IMODE(os.stat(qml_path).st_mode))
-write_atomic(manifest_path, json.dumps(manifest, indent=2) + "\n", stat.S_IMODE(os.stat(manifest_path).st_mode))
-write_atomic(shell_json, json.dumps(config, indent=2) + "\n", stat.S_IMODE(os.stat(shell_json).st_mode))
+write_atomic(manifest_path, json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", stat.S_IMODE(os.stat(manifest_path).st_mode))
+write_atomic(shell_json, json.dumps(config, indent=2, ensure_ascii=False) + "\n", stat.S_IMODE(os.stat(shell_json).st_mode))
 PY
 }
 
@@ -195,8 +245,9 @@ fi
 # runtime file is there, is no symlink, and is owned and writable only by you.
 if [[ $src -ef $dest ]]; then
   catalogs=("$dest"/i18n/*.json)
+  indicator_paths=("${indicator_files[@]/#/indicator/}")
   for f in . i18n scripts indicator manifest.json Service.qml BarWidget.qml ClipIcon.qml LICENSE \
-      "${catalogs[@]#"$dest/"}" scripts/record.sh indicator/AudioClip.qml; do
+      "${catalogs[@]#"$dest/"}" scripts/record.sh "${indicator_paths[@]}"; do
     p="$dest/$f"
     if [[ $f == . || $f == i18n || $f == scripts || $f == indicator ]]; then
       kind=directory; [[ -d $p ]] && ok=1 || ok=0
@@ -210,9 +261,12 @@ if [[ $src -ef $dest ]]; then
     fi
   done
 else
-  mkdir -p "$dest/i18n" "$dest/scripts"
+  mkdir -p "$dest/i18n" "$dest/scripts" "$dest/indicator"
   cp "$src/manifest.json" "$src/Service.qml" "$src/BarWidget.qml" "$src/ClipIcon.qml" "$src/LICENSE" "$dest/"
   cp "$src"/i18n/*.json "$dest/i18n/"
+  for fname in "${indicator_files[@]}"; do
+    cp "$src/indicator/$fname" "$dest/indicator/$fname"
+  done
   install -m 755 "$src/scripts/record.sh" "$dest/scripts/record.sh"
 fi
 
@@ -221,11 +275,32 @@ omarchy-shell shell rescanPlugins >/dev/null
 
 if [[ $mode == indicator ]]; then
   indicator_edit apply
-  echo "Added the AudioClip indicator to $clone"
+  echo "Added the AudioClip indicator to $clone (replacing omarchy.indicators on the bar)"
 else
-  # Placed on the bar already? (Enabled alone is not enough: --indicator keeps
-  # the plugin enabled with no button on the bar.)
-  placed="$(python3 -I -c '
+  # If AudioClip is already active inside a cloned indicators widget on the bar,
+  # do not also add the standalone button (which would show two icons/counters).
+  active_indicator_clone="$(python3 -I -c '
+import json, os, sys
+shell_json, plugins_dir = sys.argv[1:3]
+try:
+    layout = json.load(open(shell_json)).get("bar", {}).get("layout", {})
+except (OSError, ValueError):
+    layout = {}
+for items in layout.values():
+    if not isinstance(items, list):
+        continue
+    for e in items:
+        eid = e.get("id") if isinstance(e, dict) else e
+        if isinstance(eid, str) and os.path.isfile(os.path.join(plugins_dir, eid, "indicators", "AudioClip.qml")):
+            print(eid)
+            sys.exit(0)
+' "$HOME/.config/omarchy/shell.json" "$HOME/.config/omarchy/plugins")"
+  if [[ -n $active_indicator_clone ]]; then
+    echo "AudioClip is already active in $active_indicator_clone; skipping standalone button placement."
+    echo "Run './install.sh --indicator' to update $active_indicator_clone, or 'omarchy plugin enable omarchy.indicators' first to switch back to the standalone button."
+  else
+    # Placed on the bar already?
+    placed="$(python3 -I -c '
 import json, sys
 try:
     layout = json.load(open(sys.argv[2])).get("bar", {}).get("layout", {})
@@ -234,13 +309,14 @@ except (OSError, ValueError):
 print(any(isinstance(e, dict) and e.get("id") == sys.argv[1] or e == sys.argv[1]
           for items in layout.values() if isinstance(items, list) for e in items))
 ' "$id" "$HOME/.config/omarchy/shell.json")"
-  if [[ $placed != True ]]; then
-    if (($#)); then
-      omarchy plugin enable "$id" "$@" || omarchy bar put "$id" "$@"
-    else
-      omarchy plugin enable "$id" --section centerBegin || omarchy bar put "$id" --section centerBegin
-      if grep -q '"omarchy.indicators"' "$HOME/.config/omarchy/shell.json" 2>/dev/null; then
-        omarchy bar move "$id" --after omarchy.indicators
+    if [[ $placed != True ]]; then
+      if (($#)); then
+        omarchy plugin enable "$id" "$@" || omarchy bar put "$id" "$@"
+      else
+        omarchy plugin enable "$id" --section centerBegin || omarchy bar put "$id" --section centerBegin
+        if grep -q '"omarchy.indicators"' "$HOME/.config/omarchy/shell.json" 2>/dev/null; then
+          omarchy bar move "$id" --after omarchy.indicators
+        fi
       fi
     fi
   fi
