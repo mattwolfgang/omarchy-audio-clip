@@ -261,13 +261,59 @@ if [[ $src -ef $dest ]]; then
     fi
   done
 else
-  mkdir -p "$dest/i18n" "$dest/scripts" "$dest/indicator"
-  cp "$src/manifest.json" "$src/Service.qml" "$src/BarWidget.qml" "$src/ClipIcon.qml" "$src/LICENSE" "$dest/"
-  cp "$src"/i18n/*.json "$dest/i18n/"
-  for fname in "${indicator_files[@]}"; do
-    cp "$src/indicator/$fname" "$dest/indicator/$fname"
-  done
-  install -m 755 "$src/scripts/record.sh" "$dest/scripts/record.sh"
+  # Copy files atomically into real, user-owned directories (never following
+  # symlinks at the destination).
+  python3 -I - "$src" "$dest" "${indicator_files[@]}" <<'PY'
+import glob, os, stat, sys, tempfile
+
+src, dest = sys.argv[1:3]
+indicator_files = sys.argv[3:]
+uid = os.getuid()
+
+def fail(message):
+    sys.exit("Refusing to install: " + message)
+
+def ensure_safe_dir(path):
+    if os.path.lexists(path):
+        st = os.lstat(path)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != uid or st.st_mode & 0o022:
+            fail(path + " must be a real directory owned by you and writable only by you")
+    else:
+        os.mkdir(path, 0o755)
+
+def copy_atomic(src_path, dst_path, file_mode):
+    st_src = os.lstat(src_path)
+    if not stat.S_ISREG(st_src.st_mode):
+        fail(src_path + " is not a regular file")
+    if os.path.lexists(dst_path):
+        st_dst = os.lstat(dst_path)
+        if not stat.S_ISREG(st_dst.st_mode) or st_dst.st_uid != uid or st_dst.st_mode & 0o022:
+            fail(dst_path + " must be a regular file owned by you and writable only by you")
+    with open(src_path, "rb") as f:
+        data = f.read()
+    fd, tmp = tempfile.mkstemp(prefix=".audio-clip-", dir=os.path.dirname(dst_path))
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.chmod(tmp, file_mode)
+        os.replace(tmp, dst_path)
+    except BaseException:
+        os.unlink(tmp)
+        raise
+
+ensure_safe_dir(os.path.dirname(dest))
+ensure_safe_dir(dest)
+for sub in ("i18n", "scripts", "indicator"):
+    ensure_safe_dir(os.path.join(dest, sub))
+
+for fname in ("manifest.json", "Service.qml", "BarWidget.qml", "ClipIcon.qml", "LICENSE"):
+    copy_atomic(os.path.join(src, fname), os.path.join(dest, fname), 0o644)
+for path in sorted(glob.glob(os.path.join(src, "i18n", "*.json"))):
+    copy_atomic(path, os.path.join(dest, "i18n", os.path.basename(path)), 0o644)
+for fname in indicator_files:
+    copy_atomic(os.path.join(src, "indicator", fname), os.path.join(dest, "indicator", fname), 0o644)
+copy_atomic(os.path.join(src, "scripts", "record.sh"), os.path.join(dest, "scripts", "record.sh"), 0o755)
+PY
 fi
 
 # A first install is a new folder the shell may not have scanned yet.
@@ -277,23 +323,54 @@ if [[ $mode == indicator ]]; then
   indicator_edit apply
   echo "Added the AudioClip indicator to $clone (replacing omarchy.indicators on the bar)"
 else
-  # If AudioClip is already active inside a cloned indicators widget on the bar,
-  # do not also add the standalone button (which would show two icons/counters).
+  # If AudioClip is already actively configured inside an enabled cloned
+  # indicators widget on the bar, do not also add the standalone button (which
+  # would show two icons/counters).
   active_indicator_clone="$(python3 -I -c '
-import json, os, sys
+import json, os, re, stat, sys
 shell_json, plugins_dir = sys.argv[1:3]
 try:
-    layout = json.load(open(shell_json)).get("bar", {}).get("layout", {})
+    config = json.load(open(shell_json))
 except (OSError, ValueError):
-    layout = {}
-for items in layout.values():
-    if not isinstance(items, list):
-        continue
-    for e in items:
-        eid = e.get("id") if isinstance(e, dict) else e
-        if isinstance(eid, str) and os.path.isfile(os.path.join(plugins_dir, eid, "indicators", "AudioClip.qml")):
-            print(eid)
-            sys.exit(0)
+    config = {}
+layout = config.get("bar", {}).get("layout", {})
+disabled = set(config.get("disabledPlugins", [])) if isinstance(config.get("disabledPlugins"), list) else set()
+def entry_id(x):
+    return x.get("id") if isinstance(x, dict) else x
+if isinstance(layout, dict):
+    for items in layout.values():
+        if not isinstance(items, list):
+            continue
+        for e in items:
+            eid = entry_id(e)
+            if not isinstance(eid, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", eid) or eid in disabled:
+                continue
+            ind_file = os.path.join(plugins_dir, eid, "indicators", "AudioClip.qml")
+            try:
+                if not stat.S_ISREG(os.lstat(ind_file).st_mode):
+                    continue
+            except OSError:
+                continue
+            explicit = None
+            if isinstance(e, dict):
+                for key in ("items", "indicators"):
+                    if isinstance(e.get(key), list) and e[key]:
+                        explicit = [entry_id(x) for x in e[key]]
+                        break
+            if explicit is not None:
+                if "AudioClip" in explicit:
+                    print(eid)
+                    sys.exit(0)
+                continue
+            qml_path = os.path.join(plugins_dir, eid, "Indicators.qml")
+            try:
+                text = open(qml_path, "r", encoding="utf-8").read(1024 * 1024)
+            except OSError:
+                continue
+            m = re.search(r"defaultIndicatorEntries: \[([^\]]*)\]", text)
+            if m and "AudioClip" in re.findall(r"\"([A-Za-z][A-Za-z0-9_]*)\"", m.group(1)):
+                print(eid)
+                sys.exit(0)
 ' "$HOME/.config/omarchy/shell.json" "$HOME/.config/omarchy/plugins")"
   if [[ -n $active_indicator_clone ]]; then
     echo "AudioClip is already active in $active_indicator_clone; skipping standalone button placement."

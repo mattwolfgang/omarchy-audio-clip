@@ -54,6 +54,17 @@ BarIndicator {
     }
   }
 
+  // External toggles (`omarchy toggle nightlight`) refresh the nightlight
+  // service without emitting omarchy.indicators refresh or writing a state
+  // file; keep the clone in sync with a bounded periodic check (only on the
+  // non-active copy so an active indicator never polls twice).
+  Timer {
+    interval: 5000
+    repeat: true
+    running: !root.nightlightService && root.indicatorBlock !== "active"
+    onTriggered: root.refresh()
+  }
+
   Process {
     id: statusProc
     command: ["bash", "-c", "set -o pipefail; timeout -k 1 2 omarchy-shell nightlight status | head -c 256"]
