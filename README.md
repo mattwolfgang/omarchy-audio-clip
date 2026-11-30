@@ -48,7 +48,7 @@ Omarchy lets a plugin reach only its own service, and the indicator belongs to t
 
 `--indicator` checks everything before it changes anything: the clone's files and `shell.json` must exist, be owned by you and be writable only by you. It then replaces each file atomically, keeping its permissions, and edits the clone's files as text, so the rest stays as it is. To update the plugin later, run `./install.sh --indicator` again; plain `./install.sh` skips placing the standalone button while an indicator clone is active.
 
-A clone no longer follows Omarchy's updates to `Indicators.qml` automatically (if Omarchy updates the bar's indicators widget, remove and re-clone `omarchy.indicators`, then re-run `./install.sh --indicator`). To go back to the standalone button: `omarchy plugin enable omarchy.indicators` takes the clone off the bar, then `./install.sh` puts the standalone button back.
+A clone no longer follows Omarchy's updates to `Indicators.qml` automatically (`--indicator` does apply a targeted hover-reveal migration if the clone still uses the removed `bar.centerSectionRevealHeld` API; for other upstream changes, remove and re-clone `omarchy.indicators`, then re-run `./install.sh --indicator`). To go back to the standalone button: `omarchy plugin enable omarchy.indicators` takes the clone off the bar, then `./install.sh` puts the standalone button back.
 
 ### Keybinding
 

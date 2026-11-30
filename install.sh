@@ -85,16 +85,66 @@ def insert_after(items, name, after):
     out.insert(at, name)
     return out
 
-def stock_defaults():
+_stock_qml_cache = False
+
+def _safe_dir_chain(path, uid, allow_symlinks=False):
+    cur = os.path.dirname(path)
+    while True:
+        st_dir = os.lstat(cur)
+        if allow_symlinks and stat.S_ISLNK(st_dir.st_mode):
+            if st_dir.st_uid not in (0, uid):
+                return False
+        else:
+            if not stat.S_ISDIR(st_dir.st_mode) or st_dir.st_uid not in (0, uid):
+                return False
+            if (st_dir.st_mode & 0o022) and not (st_dir.st_uid == 0 and (st_dir.st_mode & stat.S_ISVTX)):
+                return False
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return True
+        cur = parent
+
+def read_stock_indicators_qml():
+    global _stock_qml_cache
+    if _stock_qml_cache is not False:
+        return _stock_qml_cache
     stock_qml = os.path.join(omarchy_path, "shell", "plugins", "bar", "widgets", "Indicators.qml")
+    uid = os.getuid()
+    limit = 4 * 1024 * 1024
+    fd = -1
     try:
-        m = re.search(r"defaultIndicatorEntries: \[([^\]]*)\]", read(stock_qml))
+        orig = os.path.abspath(stock_qml)
+        resolved = os.path.realpath(orig)
+        if not _safe_dir_chain(orig, uid, allow_symlinks=True) or not _safe_dir_chain(resolved, uid, allow_symlinks=False):
+            _stock_qml_cache = None
+            return None
+        fd = os.open(resolved, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid not in (0, uid) or (st.st_mode & 0o022):
+            _stock_qml_cache = None
+            return None
+        with os.fdopen(fd, "rb") as f:
+            fd = -1
+            data = f.read(limit + 1)
+        if len(data) > limit:
+            _stock_qml_cache = None
+            return None
+        _stock_qml_cache = data.decode()
+    except (OSError, UnicodeDecodeError):
+        _stock_qml_cache = None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    return _stock_qml_cache
+
+def stock_defaults():
+    stock_qml_text = read_stock_indicators_qml()
+    if stock_qml_text:
+        m = re.search(r"defaultIndicatorEntries: \[([^\]]*)\]", stock_qml_text)
         if m:
             found = re.findall(r'"([A-Za-z][A-Za-z0-9_]*)"', m.group(1))
             if found:
                 return found
-    except OSError:
-        pass
     return list(STOCK_DEFAULTS)
 
 check_owned(cdir, "dir")
@@ -121,6 +171,219 @@ if not m or not re.fullmatch(r'\s*("[A-Za-z][A-Za-z0-9_]*"\s*,\s*)*("[A-Za-z][A-
 existing = re.findall(r'"([A-Za-z][A-Za-z0-9_]*)"', m.group(1))
 if not existing or existing == [NAME]:
     existing = stock_defaults()
+# If the clone still uses the legacy bar.centerSectionRevealHeld binding
+# after Omarchy replaced it with hiddenBlockZone in stock Indicators.qml,
+# apply a targeted in-place migration of the hover-reveal blocks so custom
+# handlers, styling, and the clone's indicators/ loader path stay intact.
+LEGACY_HOVER_PATCHES = (
+    (
+        "  readonly property bool alwaysShowIndicators: setting(\"alwaysShow\", false) === true\n"
+        "  readonly property bool revealInactiveIndicators: alwaysShowIndicators || indicatorAreaHovered || indicatorItemHovered || (bar && bar.centerSectionRevealHeld === true && bar.centerHoverRevealSuppressed !== true)",
+        "  property bool hoverRevealHeld: false\n"
+        "  readonly property bool alwaysShowIndicators: setting(\"alwaysShow\", false) === true\n"
+        "  readonly property bool revealInactiveIndicators: alwaysShowIndicators || inTraySection || hoverRevealHeld",
+    ),
+    (
+        "  function setIndicatorAreaHovered(hovered) {\n"
+        "    indicatorAreaHovered = hovered\n"
+        "    if (hovered) indicatorHideTimer.stop()\n"
+        "    else indicatorHideTimer.restart()\n"
+        "  }\n\n"
+        "  function setIndicatorItemHovered(hovered) {\n"
+        "    if (hovered) {\n"
+        "      indicatorItemHovered = true\n"
+        "      indicatorHideTimer.stop()\n"
+        "    } else {\n"
+        "      indicatorHideTimer.restart()\n"
+        "    }\n"
+        "  }",
+        "  function setIndicatorAreaHovered(hovered) {\n"
+        "    indicatorAreaHovered = hovered\n"
+        "    syncHoverReveal()\n"
+        "  }\n\n"
+        "  function setIndicatorItemHovered(hovered) {\n"
+        "    indicatorItemHovered = hovered\n"
+        "    syncHoverReveal()\n"
+        "  }\n\n"
+        "  function syncHoverReveal() {\n"
+        "    if (indicatorAreaHovered || indicatorItemHovered) {\n"
+        "      indicatorHideTimer.stop()\n"
+        "      hoverRevealHeld = true\n"
+        "    } else {\n"
+        "      indicatorHideTimer.restart()\n"
+        "    }\n"
+        "  }",
+    ),
+    (
+        "  Timer {\n"
+        "    id: indicatorHideTimer\n"
+        "    interval: 120\n"
+        "    onTriggered: {\n"
+        "      if (!root.indicatorAreaHovered)\n"
+        "        root.indicatorItemHovered = false\n"
+        "    }\n"
+        "  }",
+        "  Timer {\n"
+        "    id: indicatorHideTimer\n"
+        "    interval: 120\n"
+        "    onTriggered: if (!root.indicatorAreaHovered && !root.indicatorItemHovered) root.hoverRevealHeld = false\n"
+        "  }",
+    ),
+    (
+        "  Loader {\n"
+        "    id: orientationLoader\n"
+        "    sourceComponent: root.vertical ? verticalIndicatorsTree : horizontalIndicatorsTree\n"
+        "  }",
+        "  Loader {\n"
+        "    id: orientationLoader\n"
+        "    sourceComponent: root.vertical ? verticalIndicatorsTree : horizontalIndicatorsTree\n"
+        "  }\n\n"
+        "  Item {\n"
+        "    objectName: \"hiddenBlockZone\"\n\n"
+        "    readonly property real reach: (orientationLoader.item ? orientationLoader.item.inactiveLength : 0) * (root.revealInactiveIndicators ? 0.5 : 1)\n"
+        "    readonly property real alongStart: root.fixedAtStart ? 0 : -reach\n"
+        "    readonly property real alongLength: (root.vertical ? root.implicitHeight : root.implicitWidth) + reach\n\n"
+        "    x: root.vertical ? 0 : alongStart\n"
+        "    y: root.vertical ? alongStart : 0\n"
+        "    width: root.vertical ? root.implicitWidth : alongLength\n"
+        "    height: root.vertical ? alongLength : root.implicitHeight\n\n"
+        "    HoverHandler {\n"
+        "      onHoveredChanged: root.setIndicatorAreaHovered(hovered)\n"
+        "    }\n"
+        "  }",
+    ),
+    (
+        "  Component {\n"
+        "    id: horizontalIndicatorsTree\n\n"
+        "    Item {\n"
+        "      implicitWidth: activeHorizontalBlock.implicitWidth + inactiveHorizontalArea.implicitWidth\n"
+        "      implicitHeight: Math.max(activeHorizontalBlock.implicitHeight, inactiveHorizontalArea.implicitHeight)\n"
+        "      width: implicitWidth\n"
+        "      height: implicitHeight\n\n"
+        "      HoverHandler {\n"
+        "        onHoveredChanged: root.setIndicatorAreaHovered(hovered)\n"
+        "      }",
+        "  Component {\n"
+        "    id: horizontalIndicatorsTree\n\n"
+        "    Item {\n"
+        "      readonly property real inactiveLength: inactiveHorizontalBlock.implicitWidth\n\n"
+        "      implicitWidth: activeHorizontalBlock.implicitWidth + inactiveHorizontalArea.implicitWidth\n"
+        "      implicitHeight: Math.max(activeHorizontalBlock.implicitHeight, inactiveHorizontalArea.implicitHeight)\n"
+        "      width: implicitWidth\n"
+        "      height: implicitHeight",
+    ),
+    (
+        "          horizontal: true\n"
+        "          reportActiveState: !root.vertical\n"
+        "        }\n\n"
+        "        HoverHandler {\n"
+        "          onHoveredChanged: root.setIndicatorAreaHovered(hovered)\n"
+        "        }\n"
+        "      }",
+        "          horizontal: true\n"
+        "          reportActiveState: !root.vertical\n"
+        "        }\n"
+        "      }",
+    ),
+    (
+        "  Component {\n"
+        "    id: verticalIndicatorsTree\n\n"
+        "    Item {\n"
+        "      implicitWidth: Math.max(activeVerticalBlock.implicitWidth, inactiveVerticalArea.implicitWidth)\n"
+        "      implicitHeight: activeVerticalBlock.implicitHeight + inactiveVerticalArea.implicitHeight\n"
+        "      width: implicitWidth\n"
+        "      height: implicitHeight\n\n"
+        "      HoverHandler {\n"
+        "        onHoveredChanged: root.setIndicatorAreaHovered(hovered)\n"
+        "      }",
+        "  Component {\n"
+        "    id: verticalIndicatorsTree\n\n"
+        "    Item {\n"
+        "      readonly property real inactiveLength: inactiveVerticalBlock.implicitHeight\n\n"
+        "      implicitWidth: Math.max(activeVerticalBlock.implicitWidth, inactiveVerticalArea.implicitWidth)\n"
+        "      implicitHeight: activeVerticalBlock.implicitHeight + inactiveVerticalArea.implicitHeight\n"
+        "      width: implicitWidth\n"
+        "      height: implicitHeight",
+    ),
+    (
+        "          horizontal: false\n"
+        "          reportActiveState: root.vertical\n"
+        "        }\n\n"
+        "        HoverHandler {\n"
+        "          onHoveredChanged: root.setIndicatorAreaHovered(hovered)\n"
+        "        }\n"
+        "      }",
+        "          horizontal: false\n"
+        "          reportActiveState: root.vertical\n"
+        "        }\n"
+        "      }",
+    ),
+    (
+        "  HoverHandler {\n"
+        "    onHoveredChanged: root.setIndicatorAreaHovered(hovered)\n"
+        "  }\n\n"
+        "  component ActiveIndicatorBlock: Item {",
+        "  component ActiveIndicatorBlock: Item {",
+    ),
+)
+
+def strip_qml_comments(text):
+    out = []
+    i = 0
+    n = len(text)
+    quote = None
+    while i < n:
+        ch = text[i]
+        if quote is not None:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            out.append(ch)
+            i += 1
+        elif ch == "/" and i + 1 < n and text[i + 1] == "/":
+            nl = text.find("\n", i + 2)
+            if nl == -1:
+                break
+            out.append("\n")
+            i = nl + 1
+        elif ch == "/" and i + 1 < n and text[i + 1] == "*":
+            end = text.find("*/", i + 2)
+            if end == -1:
+                break
+            out.append(" ")
+            i = end + 2
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+qml_code = strip_qml_comments(qml)
+if re.search(r"\bbar\.centerSectionRevealHeld\b", qml_code):
+    stock_qml_text = read_stock_indicators_qml()
+    if not stock_qml_text:
+        fail("cannot read trusted stock Indicators.qml to verify compatibility for legacy clone " + qml_path)
+    stock_code = strip_qml_comments(stock_qml_text)
+    if (not re.search(r"\bbar\.centerSectionRevealHeld\b", stock_code)
+            and re.search(r'\bobjectName[ \t]*:[ \t]*"hiddenBlockZone"', stock_code)):
+        if re.search(r'\bobjectName[ \t]*:[ \t]*"hiddenBlockZone"', qml_code):
+            fail(qml_path + " mixes hiddenBlockZone with removed bar.centerSectionRevealHeld; remove and re-clone omarchy.indicators, then re-run ./install.sh --indicator")
+        migrated = qml
+        for old_block, new_block in LEGACY_HOVER_PATCHES:
+            if migrated.count(old_block) != 1:
+                fail(qml_path + " uses removed bar.centerSectionRevealHeld and could not be migrated automatically; remove and re-clone omarchy.indicators, then re-run ./install.sh --indicator")
+            migrated = migrated.replace(old_block, new_block, 1)
+        if re.search(r"\bbar\.centerSectionRevealHeld\b", strip_qml_comments(migrated)):
+            fail(qml_path + " still references removed bar.centerSectionRevealHeld after migration; remove and re-clone omarchy.indicators, then re-run ./install.sh --indicator")
+        qml = migrated
+        m = re.search(r"defaultIndicatorEntries: \[([^\]]*)\]", qml)
 entries = insert_after(existing, NAME, AFTER)
 formatted = " " + ", ".join('"%s"' % x for x in entries) + " "
 qml = qml[:m.start(1)] + formatted + qml[m.end(1):]
