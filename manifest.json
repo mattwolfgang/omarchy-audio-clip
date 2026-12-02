@@ -19,7 +19,7 @@
     "description": "Click to start and stop recording an audio clip from your microphone",
     "category": "Media",
     "allowMultiple": false,
-    "defaultSection": "center"
+    "defaultSection": "centerEnd"
   },
   "homepage": "https://github.com/mattwolfgang/omarchy-audio-clip"
 }

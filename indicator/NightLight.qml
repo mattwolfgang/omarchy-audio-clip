@@ -4,24 +4,21 @@ import Quickshell.Io
 import qs.Commons
 import qs.Ui
 
-// Clone-compatible NightLight indicator. Uses the first-party nightlight
-// service when available; in a cloned indicators widget it queries and toggles
-// through the nightlight IPC target.
+// Clone-compatible NightLight indicator. Queries and toggles through the
+// nightlight IPC target.
 BarIndicator {
   id: root
 
-  readonly property var nightlightService: bar?.shell?.firstPartyServiceFor("omarchy.nightlight")
-  property bool fallbackEnabled: false
+  property bool nightlightEnabled: false
   property bool refreshPending: false
 
-  active: nightlightService ? nightlightService.enabled : fallbackEnabled
+  active: nightlightEnabled
   activeText: "󰔎"
   inactiveText: "󰔎"
   activeTooltipText: I18n.t("bar.dayLight")
   inactiveTooltipText: I18n.t("bar.nightLight")
 
   function refresh() {
-    if (root.nightlightService) return
     if (statusProc.running) {
       root.refreshPending = true
       return
@@ -31,10 +28,6 @@ BarIndicator {
   }
 
   function toggle() {
-    if (root.nightlightService) {
-      root.nightlightService.setNightlight(!root.effectiveActive)
-      return
-    }
     var action = root.effectiveActive ? "disable" : "enable"
     Quickshell.execDetached([
       "bash", "-c",
@@ -61,7 +54,7 @@ BarIndicator {
   Timer {
     interval: 5000
     repeat: true
-    running: !root.nightlightService && root.indicatorBlock !== "active"
+    running: root.indicatorBlock !== "active"
     onTriggered: root.refresh()
   }
 
@@ -73,7 +66,7 @@ BarIndicator {
       if (exitCode === 0) {
         try {
           var data = JSON.parse(String(statusOut.text || "").slice(0, 256).trim())
-          if (data && typeof data.enabled === "boolean") root.fallbackEnabled = data.enabled
+          if (data && typeof data.enabled === "boolean") root.nightlightEnabled = data.enabled
         } catch (error) {
         }
       }

@@ -5,22 +5,17 @@ import Quickshell.Io
 import qs.Commons as Commons
 import qs.Ui
 
-// Clone-compatible RemoteSession indicator. Uses the first-party remote-session
-// service when available; in a cloned indicators widget it runs the same
-// read-only gliff-server probe on Hyprland screencast events.
+// Clone-compatible RemoteSession indicator. Runs the read-only gliff-server
+// probe on Hyprland screencast events.
 BarIndicator {
   id: root
 
-  readonly property var remoteSessionService: bar?.shell?.firstPartyServiceFor("omarchy.remote-session")
   readonly property string omarchyPath: Quickshell.env("OMARCHY_PATH") || "/usr/share/omarchy"
-  property bool fallbackActive: false
-  property var fallbackPeers: []
+  property bool sessionActive: false
+  property var peers: []
   property bool refreshPending: false
 
-  readonly property var peers: remoteSessionService && Array.isArray(remoteSessionService.peers)
-    ? remoteSessionService.peers : fallbackPeers
-
-  active: remoteSessionService ? remoteSessionService.active : fallbackActive
+  active: sessionActive
   activeText: "󰢹"
   activeTooltipText: peers.length > 0 ? Commons.I18n.t("bar.remoteSessionFrom").arg(peers.join(", ")) : Commons.I18n.t("bar.remoteSession")
   useActiveColor: true
@@ -28,10 +23,6 @@ BarIndicator {
   revealWhenInactive: false
 
   function refresh() {
-    if (root.remoteSessionService) {
-      root.remoteSessionService.refresh()
-      return
-    }
     if (probeProc.running) {
       root.refreshPending = true
       return
@@ -40,23 +31,25 @@ BarIndicator {
     probeProc.running = true
   }
 
-  function applyProbe(raw) {
-    var lines = String(raw || "").slice(0, 4096).split("\n")
-    var found = false
-    var nextPeers = []
-    for (var i = 0; i < lines.length; i++) {
-      var parts = lines[i].trim().split(/\s+/)
-      if (!parts[0]) continue
+  function applyProbe(raw, truncated) {
+    const text = String(raw || "").slice(0, 4096)
+    const lines = text.split("\n")
+    if (truncated && lines.length > 0 && !text.endsWith("\n")) lines.pop()
+    let found = false
+    const nextPeers = []
+    for (let i = 0; i < lines.length; i++) {
+      const parts = lines[i].trim().split(/\s+/)
+      if (!/^\d+$/.test(parts[0] || "")) continue
       found = true
-      var peer = (parts[1] || "").slice(0, 64)
+      const peer = (parts[1] || "").slice(0, 64)
       if (/^[A-Za-z0-9._:%-]+$/.test(peer) && nextPeers.indexOf(peer) === -1 && nextPeers.length < 16)
         nextPeers.push(peer)
     }
-    root.fallbackActive = found
-    root.fallbackPeers = nextPeers
+    root.sessionActive = found
+    root.peers = nextPeers
   }
 
-  Component.onCompleted: if (!remoteSessionService) refresh()
+  Component.onCompleted: refresh()
 
   Connections {
     target: root.indicatorHost
@@ -66,7 +59,6 @@ BarIndicator {
 
   Connections {
     target: Hyprland
-    enabled: !root.remoteSessionService
     function onRawEvent(event) {
       if (!event) return
       var name = String(event.name || "")
@@ -84,7 +76,7 @@ BarIndicator {
   Timer {
     interval: 2000
     repeat: true
-    running: !root.remoteSessionService && root.fallbackActive
+    running: root.sessionActive
     onTriggered: root.refresh()
   }
 
@@ -93,7 +85,7 @@ BarIndicator {
     command: ["bash", "-c", "set -o pipefail; timeout -k 1 2 bash \"$1\" | head -c 4096", "bash", root.omarchyPath + "/shell/plugins/services/remote-session/probe.sh"]
     stdout: StdioCollector { id: probeOut }
     onExited: function(exitCode) {
-      if (exitCode === 0) root.applyProbe(probeOut.text)
+      if (exitCode === 0 || exitCode === 141) root.applyProbe(probeOut.text, exitCode === 141)
       if (root.refreshPending) Qt.callLater(root.refresh)
     }
   }

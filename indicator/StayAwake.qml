@@ -4,19 +4,17 @@ import Quickshell.Io
 import qs.Commons
 import qs.Ui
 
-// Clone-compatible StayAwake indicator. Uses the first-party idle service when
-// available; in a cloned indicators widget it watches the stay-awake state
-// directory and toggles via the idle IPC target.
+// Clone-compatible StayAwake indicator. Watches the stay-awake state directory
+// and toggles via the idle IPC target.
 BarIndicator {
   id: root
 
-  readonly property var idleService: bar?.shell?.firstPartyServiceFor("omarchy.idle")
   readonly property string stateDir: Quickshell.env("HOME") + "/.local/state/omarchy/indicators"
   readonly property string stateFile: stateDir + "/stay-awake"
-  property bool fallbackStayAwake: false
+  property bool stayAwake: false
   property bool refreshPending: false
 
-  active: idleService ? idleService.stayAwake : fallbackStayAwake
+  active: stayAwake
   // A mug without a saucer, which drew a line under the cup.
   activeText: ""
   inactiveText: ""
@@ -24,7 +22,6 @@ BarIndicator {
   inactiveTooltipText: I18n.t("bar.stayAwake")
 
   function refresh() {
-    if (root.idleService) return
     if (stateProbe.running) {
       root.refreshPending = true
       return
@@ -34,10 +31,6 @@ BarIndicator {
   }
 
   function toggle() {
-    if (root.idleService) {
-      root.idleService.setIdleEnabled(root.effectiveActive)
-      return
-    }
     var action = root.effectiveActive ? "enable" : "disable"
     Quickshell.execDetached([
       "bash", "-c",
@@ -56,18 +49,18 @@ BarIndicator {
 
   FileView {
     id: stateDirWatcher
-    path: !root.idleService ? root.stateDir : ""
-    watchChanges: !root.idleService
+    path: root.stateDir
+    watchChanges: true
     printErrors: false
     onFileChanged: root.refresh()
   }
 
   Process {
     id: stateProbe
-    command: ["test", "-f", root.stateFile]
+    command: ["timeout", "-k", "1", "2", "test", "-f", root.stateFile]
     onExited: function(exitCode) {
-      root.fallbackStayAwake = exitCode === 0
-      if (!root.idleService) stateDirWatcher.reload()
+      if (exitCode === 0 || exitCode === 1) root.stayAwake = exitCode === 0
+      stateDirWatcher.reload()
       if (root.refreshPending) Qt.callLater(root.refresh)
     }
   }
