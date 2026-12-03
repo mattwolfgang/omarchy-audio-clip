@@ -49,10 +49,38 @@ Item {
 
   // The indicators group (if the AudioClip indicator is in it) cannot reach
   // this service directly; tell it to ask again whenever recording starts or
-  // stops, as Omarchy's screen recorder does for its own indicator.
-  onRecordingChanged: {
-    Quickshell.execDetached(["timeout", "-k", "1", "5", "omarchy-shell", "-q", "audio-clip-recorder.indicator", "refresh"])
+  // stops, retrying briefly on transient IPC failures.
+  property bool indicatorRefreshPending: false
+  property int indicatorRefreshAttempts: 0
+  readonly property int maxIndicatorRefreshAttempts: 3
+
+  function launchIndicatorRefresh() {
+    indicatorRefreshProc.sawExit = false
+    indicatorRefreshProc.running = true
+    if (!indicatorRefreshProc.running && !indicatorRefreshProc.sawExit) {
+      indicatorRefreshProc.sawExit = true
+      if (root.indicatorRefreshPending) {
+        root.indicatorRefreshPending = false
+        Qt.callLater(root.notifyIndicator)
+      } else if (root.indicatorRefreshAttempts < root.maxIndicatorRefreshAttempts) {
+        root.indicatorRefreshAttempts += 1
+        indicatorRefreshRetry.restart()
+      }
+    }
   }
+
+  function notifyIndicator() {
+    root.indicatorRefreshAttempts = 0
+    indicatorRefreshRetry.stop()
+    if (indicatorRefreshProc.running) {
+      root.indicatorRefreshPending = true
+      return
+    }
+    root.indicatorRefreshPending = false
+    root.launchIndicatorRefresh()
+  }
+
+  onRecordingChanged: notifyIndicator()
 
   function start() {
     // Also wait for the last clip's check, which reads that clip's details.
@@ -182,6 +210,53 @@ Item {
       }
     }
     onExited: function(exitCode) { root.finished(exitCode) }
+  }
+
+  // Notifies the optional cloned indicators widget when recording state changes.
+  // Bounded to 5 s with up to 3 attempts on failure so transient IPC glitches
+  // do not leave the indicator out of sync.
+  Process {
+    id: indicatorRefreshProc
+    property bool sawExit: false
+    command: ["timeout", "-k", "1", "5", "omarchy-shell", "-q", "audio-clip-recorder.indicator", "refresh"]
+    onRunningChanged: {
+      if (running) {
+        sawExit = false
+      } else if (!sawExit) {
+        sawExit = true
+        if (root.indicatorRefreshPending) {
+          root.indicatorRefreshPending = false
+          Qt.callLater(root.notifyIndicator)
+        } else if (root.indicatorRefreshAttempts < root.maxIndicatorRefreshAttempts) {
+          root.indicatorRefreshAttempts += 1
+          indicatorRefreshRetry.restart()
+        }
+      }
+    }
+    onExited: function(exitCode) {
+      sawExit = true
+      if (root.indicatorRefreshPending) {
+        root.indicatorRefreshPending = false
+        Qt.callLater(root.notifyIndicator)
+        return
+      }
+      if (exitCode !== 0 && root.indicatorRefreshAttempts < root.maxIndicatorRefreshAttempts) {
+        root.indicatorRefreshAttempts += 1
+        indicatorRefreshRetry.restart()
+      } else {
+        root.indicatorRefreshAttempts = 0
+        indicatorRefreshRetry.stop()
+      }
+    }
+  }
+
+  Timer {
+    id: indicatorRefreshRetry
+    interval: 1000 * Math.pow(2, Math.max(0, root.indicatorRefreshAttempts - 1))
+    repeat: false
+    onTriggered: {
+      if (!indicatorRefreshProc.running) root.launchIndicatorRefresh()
+    }
   }
 
   // Opens the clips folder. No deadline: the file manager it starts may be

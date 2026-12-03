@@ -17,7 +17,9 @@ import "../../io.github.mattwolfgang.audio-clip-recorder"
 // the indicators widget, so it talks to the recorder the way the screen
 // recording indicator talks to its recorder: it asks for the state over IPC
 // when the indicators are refreshed, and the recorder refreshes them each
-// time it starts or stops. No polling.
+// time it starts or stops. When a read fails, it keeps a visible recording or
+// unknown-state indication and retries with bounded backoff until state is
+// confirmed.
 BarIndicator {
   id: root
 
@@ -28,7 +30,11 @@ BarIndicator {
 
   // Whether the recorder answered at all: without it, nothing to reveal.
   property bool available: false
+  // Stays true across failed state reads until "idle" is explicitly confirmed.
   property bool recording: false
+  // True whenever the last state read failed or returned malformed output.
+  property bool stateUnknown: false
+  property int retryFailures: 0
   property double startedAt: 0
   property double now: Date.now()
   property bool refreshPending: false
@@ -50,22 +56,40 @@ BarIndicator {
       return
     }
     root.refreshPending = false
+    retryTimer.stop()
+    stateProc.sawExit = false
     stateProc.running = true
+    if (!stateProc.running && !stateProc.sawExit) {
+      stateProc.sawExit = true
+      root.handleStateFailure()
+    }
+  }
+
+  function handleStateFailure() {
+    // Keep a visible recording or unknown-state indication until "idle" is
+    // explicitly confirmed, and schedule a bounded reconciliation retry.
+    root.stateUnknown = true
+    root.available = true
+    root.retryFailures = Math.min(root.retryFailures + 1, 6)
+    root.now = Date.now()
+    retryTimer.restart()
   }
 
   function call(method) {
     Quickshell.execDetached(["timeout", "-k", "1", "5", "omarchy-shell", root.ipcTarget, method])
   }
 
-  active: recording
+  active: recording || stateUnknown
   revealWhenInactive: available
   // An empty glyph would hide the indicator; the icon below draws instead.
   activeText: " "
   inactiveText: " "
-  activeTooltipText: strings.t("tooltip.stop").arg(elapsedText)
+  activeTooltipText: recording
+    ? (stateUnknown ? strings.t("tooltip.stopUnverified").arg(elapsedText) : strings.t("tooltip.stop").arg(elapsedText))
+    : strings.t("tooltip.unknown")
   inactiveTooltipText: strings.t("tooltip.start")
   useActiveColor: true
-  labelText: showTimer ? elapsedText : ""
+  labelText: showTimer ? (recording ? elapsedText : (stateUnknown ? "?" : "")) : ""
   // Widened for the timer, sized for the widest it gets ("59:59") so the
   // bar does not shift as the seconds tick.
   fixedWidth: vertical ? -1 : Style.bar.statusSlot + (showTimer ? Math.ceil(timerMetrics.width) + Style.space(4) : 0)
@@ -97,18 +121,71 @@ BarIndicator {
   // and at most 64 bytes.
   Process {
     id: stateProc
+    property bool sawExit: false
     // head caps the reply before the shell buffers any of it.
     command: ["bash", "-c", "set -o pipefail; timeout -k 1 2 omarchy-shell \"$1\" state | head -c 64", "bash", root.ipcTarget]
     stdout: StdioCollector { id: stateOut }
+    onRunningChanged: {
+      if (running) {
+        sawExit = false
+      } else if (!sawExit) {
+        sawExit = true
+        root.handleStateFailure()
+        if (root.refreshPending) Qt.callLater(root.refresh)
+      }
+    }
     onExited: function(exitCode) {
+      sawExit = true
       var text = String(stateOut.text || "").slice(0, 64).trim()
       var match = /^recording (\d{1,15})$/.exec(text)
-      root.available = exitCode === 0 && (match !== null || text === "idle")
-      root.recording = root.available && match !== null
-      root.startedAt = match ? Number(match[1]) : 0
-      root.now = Date.now()
+      if (exitCode === 0 && match !== null) {
+        root.available = true
+        root.recording = true
+        root.stateUnknown = false
+        root.retryFailures = 0
+        root.startedAt = Number(match[1])
+        root.now = Date.now()
+        retryTimer.stop()
+      } else if (exitCode === 0 && text === "idle") {
+        root.available = true
+        root.recording = false
+        root.stateUnknown = false
+        root.retryFailures = 0
+        root.startedAt = 0
+        root.now = Date.now()
+        retryTimer.stop()
+      } else {
+        root.handleStateFailure()
+      }
       if (root.refreshPending) Qt.callLater(root.refresh)
     }
+  }
+
+  // Bounded backoff retry whenever a state read failed or returned invalid data.
+  Timer {
+    id: retryTimer
+    interval: Math.min(1000 * Math.pow(2, Math.max(0, root.retryFailures - 1)), 15000)
+    repeat: false
+    onTriggered: root.refresh()
+  }
+
+  // Periodic reconciliation while recording so a missed stop notification
+  // cannot leave the indicator stuck indefinitely.
+  Timer {
+    id: recordingReconcileTimer
+    interval: 15000
+    repeat: true
+    running: root.recording && !root.stateUnknown
+    onTriggered: root.refresh()
+  }
+
+  // Follow-up check after an explicit toggle click in case the service's
+  // refresh IPC notification is dropped.
+  Timer {
+    id: postActionTimer
+    interval: 600
+    repeat: false
+    onTriggered: root.refresh()
   }
 
   Timer {
@@ -138,8 +215,12 @@ BarIndicator {
   }
 
   onPressed: function(code) {
-    if (!root.available) return
-    if (code === Qt.RightButton) root.call("openFolder")
-    else if (code === Qt.LeftButton) root.call("toggle")
+    if (!root.available && !root.recording && !root.stateUnknown) return
+    if (code === Qt.RightButton) {
+      root.call("openFolder")
+    } else if (code === Qt.LeftButton) {
+      root.call("toggle")
+      postActionTimer.restart()
+    }
   }
 }

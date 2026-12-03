@@ -1,6 +1,8 @@
 {
   "tooltip.start": "Record an audio clip\nRight click: open clips folder",
   "tooltip.stop": "Stop recording (%1)",
+  "tooltip.stopUnverified": "Stop recording (%1 · status unverified, retrying)",
+  "tooltip.unknown": "Audio clip recorder status unknown (retrying)\nClick to toggle · Right click: open clips folder",
   "notify.saved": "Audio clip saved",
   "notify.savedBody": "%1 · %2",
   "notify.limit": "Stopped at the %1 limit",

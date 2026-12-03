@@ -27,13 +27,15 @@ mode=plain
 [[ ${1:-} == --indicator ]] && mode=indicator
 
 # The --indicator edits, run first with "check" (every check and every new
-# file computed, nothing written) and then with "apply".
+# file computed, nothing written; prints shell.json's SHA-256) and then with
+# "apply <expected-shell-sha>".
 indicator_edit() {
   python3 -I - "$1" "$HOME/.config/omarchy/plugins/$clone" "$src/indicator" "$id" \
-    "$HOME/.config/omarchy/shell.json" "${OMARCHY_PATH:-/usr/share/omarchy}" <<'PY'
-import json, os, re, stat, sys, tempfile
+    "$HOME/.config/omarchy/shell.json" "${OMARCHY_PATH:-/usr/share/omarchy}" \
+    "$HOME/.local/state/omarchy-audio-clip" "${2:-}" <<'PY'
+import fcntl, hashlib, json, os, re, stat, sys, tempfile
 
-mode, cdir, indicator_dir, plugin_id, shell_json, omarchy_path = sys.argv[1:7]
+mode, cdir, indicator_dir, plugin_id, shell_json, omarchy_path, state_dir, expected_shell_sha = sys.argv[1:9]
 clone_id = os.path.basename(cdir)
 NAME, AFTER, SOURCE = "AudioClip", "ScreenRecording", "omarchy.indicators"
 INDICATOR_FILES = ("AudioClip.qml", "StayAwake.qml", "Dnd.qml", "NightLight.qml", "RemoteSession.qml")
@@ -41,37 +43,162 @@ STOCK_DEFAULTS = [
     "PasswordlessSudo", "ScreenRecording", "RemoteSession",
     "Reminder", "NightLight", "Dnd", "StayAwake",
 ]
+# SHA-256 digests of unmodified indicator shims shipped by earlier releases so
+# upgrades from pre-hash-tracking installs keep working while user edits stay
+# untouched.
+KNOWN_PRIOR_SHIM_HASHES = {
+    "AudioClip.qml": frozenset({
+        "9312a034edb4f5e07f6032e99dc1fbab9a3d1fbf818647389900ecf5cdf81bd9",
+        "f834a9ed135ec18571130e301b24550647fb27560741c7485f7a9450aa0d65fa",
+    }),
+    "Dnd.qml": frozenset({
+        "88417537fcd1bb260737080569bfce35cd87e7943a93236d6b8e4bb5eccc150c",
+        "8c5fb02429fcd28767bf555bd2d5ff4606f6074eb119b9c065a3dde0db1417ba",
+    }),
+    "NightLight.qml": frozenset({
+        "210cb668e1211a1d3b2a4ce98e68e3ecc8f3bf87f7ef3167bdf33e2968de6e05",
+        "49914011f7086f7ba86c68c47b89b52fdcfb047f74163d0d6a2211516fc4be48",
+        "c16ac301bbadb7a2485c578337f2bc92792ca021ffa8d1428db4998e4c23fb97",
+    }),
+    "RemoteSession.qml": frozenset({
+        "02aff612e6fc8dea0a101aa29d246e479cd6d0afcc789f4f24df0895488a51ae",
+        "cfcdb1a90b98b093c55d9f3dfcd488f735fb41688cfad59c522dd2598ece3779",
+    }),
+    "StayAwake.qml": frozenset({
+        "4d7a7a4013dd467b2018dd30907aeb5eaece2936d6018816febcf818fd06f2fa",
+        "f0b4fcf302a531536b6b3f33b12aab02fdc368d06db7bd248260219578cf23cd",
+    }),
+}
+
+uid = os.getuid()
 
 def fail(message):
     sys.exit("install.sh --indicator: " + message)
 
-def check_owned(path, kind):
+def sha256_hex(data):
+    return hashlib.sha256(data).hexdigest()
+
+def check_owned_dir(path):
     try:
         st = os.lstat(path)
     except FileNotFoundError:
         fail(path + " is missing")
-    ok = stat.S_ISDIR(st.st_mode) if kind == "dir" else stat.S_ISREG(st.st_mode)
-    if not ok or st.st_uid != os.getuid() or st.st_mode & 0o022:
-        fail(path + " must be a " + ("directory" if kind == "dir" else "regular file")
-             + " owned by you and writable only by you")
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != uid or st.st_mode & 0o022:
+        fail(path + " must be a directory owned by you and writable only by you")
 
-def read(path, limit=4 * 1024 * 1024):
-    with open(path, "rb") as f:
-        data = f.read(limit + 1)
+def read_owned_file(path, limit=4 * 1024 * 1024):
+    fd = -1
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != uid or st.st_mode & 0o022:
+            fail(path + " must be a regular file owned by you and writable only by you")
+        with os.fdopen(fd, "rb") as f:
+            fd = -1
+            data = f.read(limit + 1)
+    except FileNotFoundError:
+        fail(path + " is missing")
+    except OSError as exc:
+        fail(path + " could not be read: " + str(exc))
+    finally:
+        if fd >= 0:
+            os.close(fd)
     if len(data) > limit:
         fail(path + " is too large")
-    return data.decode()
+    fp = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, sha256_hex(data))
+    return data, stat.S_IMODE(st.st_mode), fp
 
-def write_atomic(path, text, file_mode):
+def read_source_bytes(path, limit=4 * 1024 * 1024):
+    fd = -1
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            fail(path + " is not a regular file")
+        with os.fdopen(fd, "rb") as f:
+            fd = -1
+            data = f.read(limit + 1)
+    except OSError as exc:
+        fail(path + " could not be read: " + str(exc))
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(data) > limit:
+        fail(path + " is too large")
+    return data
+
+def stage_bytes(path, data, file_mode):
     fd, tmp = tempfile.mkstemp(prefix=".audio-clip-", dir=os.path.dirname(path))
     try:
-        with os.fdopen(fd, "w") as f:
-            f.write(text)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
         os.chmod(tmp, file_mode)
+        return tmp
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+def write_atomic_bytes(path, data, file_mode):
+    tmp = stage_bytes(path, data, file_mode)
+    try:
         os.replace(tmp, path)
     except BaseException:
-        os.unlink(tmp)
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
         raise
+
+def ensure_safe_state_dir(path):
+    parts = []
+    cur = os.path.abspath(path)
+    while not os.path.lexists(cur):
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        parts.append(cur)
+        cur = parent
+    if not _safe_dir_chain(os.path.join(cur, "x"), uid, allow_symlinks=False):
+        fail(cur + " has an unsafe parent directory")
+    for d in reversed(parts):
+        os.mkdir(d, 0o700)
+    check_owned_dir(path)
+
+def load_managed_hashes():
+    path = os.path.join(state_dir, "managed-indicators.json")
+    if not os.path.lexists(path):
+        return {}
+    fd = -1
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != uid or st.st_mode & 0o022:
+            return {}
+        with os.fdopen(fd, "rb") as f:
+            fd = -1
+            raw = f.read(256 * 1024 + 1)
+        if len(raw) > 256 * 1024:
+            return {}
+        parsed = json.loads(raw.decode("utf-8"))
+        return parsed if isinstance(parsed, dict) else {}
+    except (OSError, ValueError):
+        return {}
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+def save_managed_hashes(data):
+    ensure_safe_state_dir(state_dir)
+    path = os.path.join(state_dir, "managed-indicators.json")
+    if os.path.lexists(path):
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != uid or st.st_mode & 0o022:
+            fail(path + " must be a regular file owned by you and writable only by you")
+    write_atomic_bytes(path, (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8"), 0o600)
 
 def entry_id(e):
     return e.get("id") if isinstance(e, dict) else e
@@ -85,7 +212,7 @@ def insert_after(items, name, after):
     out.insert(at, name)
     return out
 
-_stock_qml_cache = False
+_stock_file_cache = {}
 
 def _safe_dir_chain(path, uid, allow_symlinks=False):
     cur = os.path.dirname(path)
@@ -104,38 +231,43 @@ def _safe_dir_chain(path, uid, allow_symlinks=False):
             return True
         cur = parent
 
-def read_stock_indicators_qml():
-    global _stock_qml_cache
-    if _stock_qml_cache is not False:
-        return _stock_qml_cache
-    stock_qml = os.path.join(omarchy_path, "shell", "plugins", "bar", "widgets", "Indicators.qml")
-    uid = os.getuid()
+def read_stock_file(*rel_parts):
+    if rel_parts in _stock_file_cache:
+        return _stock_file_cache[rel_parts]
+    stock_path = os.path.join(omarchy_path, *rel_parts)
     limit = 4 * 1024 * 1024
     fd = -1
+    result = None
     try:
-        orig = os.path.abspath(stock_qml)
+        orig = os.path.abspath(stock_path)
         resolved = os.path.realpath(orig)
         if not _safe_dir_chain(orig, uid, allow_symlinks=True) or not _safe_dir_chain(resolved, uid, allow_symlinks=False):
-            _stock_qml_cache = None
-            return None
-        fd = os.open(resolved, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_uid not in (0, uid) or (st.st_mode & 0o022):
-            _stock_qml_cache = None
-            return None
-        with os.fdopen(fd, "rb") as f:
-            fd = -1
-            data = f.read(limit + 1)
-        if len(data) > limit:
-            _stock_qml_cache = None
-            return None
-        _stock_qml_cache = data.decode()
-    except (OSError, UnicodeDecodeError):
-        _stock_qml_cache = None
+            result = None
+        else:
+            fd = os.open(resolved, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            st = os.fstat(fd)
+            if stat.S_ISREG(st.st_mode) and st.st_uid in (0, uid) and not (st.st_mode & 0o022):
+                with os.fdopen(fd, "rb") as f:
+                    fd = -1
+                    data = f.read(limit + 1)
+                if len(data) <= limit:
+                    result = data
+    except OSError:
+        result = None
     finally:
         if fd >= 0:
             os.close(fd)
-    return _stock_qml_cache
+    _stock_file_cache[rel_parts] = result
+    return result
+
+def read_stock_indicators_qml():
+    raw = read_stock_file("shell", "plugins", "bar", "widgets", "Indicators.qml")
+    if raw is None:
+        return None
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
 
 def stock_defaults():
     stock_qml_text = read_stock_indicators_qml()
@@ -147,16 +279,68 @@ def stock_defaults():
                 return found
     return list(STOCK_DEFAULTS)
 
-check_owned(cdir, "dir")
-check_owned(os.path.join(cdir, "indicators"), "dir")
+lock_fd = -1
+if mode == "apply":
+    ensure_safe_state_dir(state_dir)
+    lock_path = os.path.join(state_dir, "install.lock")
+    if os.path.lexists(lock_path):
+        st_lock = os.lstat(lock_path)
+        if not stat.S_ISREG(st_lock.st_mode) or st_lock.st_uid != uid or st_lock.st_mode & 0o022:
+            fail(lock_path + " must be a regular file owned by you and writable only by you")
+    lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    fcntl.flock(lock_fd, fcntl.LOCK_EX)
+
+check_owned_dir(cdir)
+check_owned_dir(os.path.join(cdir, "indicators"))
 qml_path = os.path.join(cdir, "Indicators.qml")
 manifest_path = os.path.join(cdir, "manifest.json")
-check_owned(qml_path, "file")
-check_owned(manifest_path, "file")
+
+managed_all = load_managed_hashes()
+managed_clone = managed_all.get(clone_id) if isinstance(managed_all.get(clone_id), dict) else {}
+
+indicator_plan = []
+new_managed_clone = dict(managed_clone)
+preserved_custom = []
 for fname in INDICATOR_FILES:
+    src_bytes = read_source_bytes(os.path.join(indicator_dir, fname))
+    src_sha = sha256_hex(src_bytes)
     target = os.path.join(cdir, "indicators", fname)
-    if os.path.lexists(target):
-        check_owned(target, "file")
+    if not os.path.lexists(target):
+        indicator_plan.append({
+            "path": target,
+            "data": src_bytes,
+            "mode": 0o644,
+            "existed": False,
+            "orig_bytes": None,
+            "orig_mode": None,
+            "orig_fp": None,
+        })
+        new_managed_clone[fname] = src_sha
+        continue
+    orig_bytes, orig_mode, orig_fp = read_owned_file(target)
+    if orig_bytes == src_bytes:
+        new_managed_clone[fname] = src_sha
+        continue
+    orig_sha = orig_fp[4]
+    stock_bytes = None if fname == "AudioClip.qml" else read_stock_file("shell", "plugins", "bar", "indicators", fname)
+    is_known_shim = (
+        orig_sha == managed_clone.get(fname)
+        or orig_sha in KNOWN_PRIOR_SHIM_HASHES.get(fname, ())
+    )
+    is_unmodified_stock = stock_bytes is not None and orig_bytes == stock_bytes
+    if is_known_shim or is_unmodified_stock:
+        indicator_plan.append({
+            "path": target,
+            "data": src_bytes,
+            "mode": orig_mode,
+            "existed": True,
+            "orig_bytes": orig_bytes,
+            "orig_mode": orig_mode,
+            "orig_fp": orig_fp,
+        })
+        new_managed_clone[fname] = src_sha
+    else:
+        preserved_custom.append(fname)
 
 # The clone replaces omarchy.indicators on the bar so every indicator shares
 # one hover-reveal group. Insert AudioClip right after ScreenRecording in
@@ -164,7 +348,11 @@ for fname in INDICATOR_FILES:
 # stripped the clone down to AudioClip alone), and keep the IPC target as
 # omarchy.indicators so system scripts (screen recording, DND, sudo, reminders)
 # keep refreshing this widget.
-qml = read(qml_path)
+qml_orig_bytes, qml_mode, qml_fp = read_owned_file(qml_path)
+try:
+    qml = qml_orig_bytes.decode("utf-8")
+except UnicodeDecodeError:
+    fail(qml_path + " is not valid UTF-8")
 m = re.search(r"defaultIndicatorEntries: \[([^\]]*)\]", qml)
 if not m or not re.fullmatch(r'\s*("[A-Za-z][A-Za-z0-9_]*"\s*,\s*)*("[A-Za-z][A-Za-z0-9_]*"\s*)?', m.group(1)):
     fail("could not find a plain defaultIndicatorEntries list in " + qml_path)
@@ -396,7 +584,11 @@ if stock_target not in qml:
     qml = qml.replace(own_target, stock_target)
 
 # The options its settings offer.
-manifest = json.loads(read(manifest_path))
+manifest_orig_bytes, manifest_mode, manifest_fp = read_owned_file(manifest_path)
+try:
+    manifest = json.loads(manifest_orig_bytes.decode("utf-8"))
+except (UnicodeDecodeError, ValueError) as exc:
+    fail(manifest_path + " is not valid JSON: " + str(exc))
 for field in manifest.get("barWidget", {}).get("schema", []):
     if field.get("key") == "items" and isinstance(field.get("options"), list):
         options = field["options"]
@@ -412,8 +604,13 @@ for field in manifest.get("barWidget", {}).get("schema", []):
 # plugins list so Service.qml keeps running.
 if not os.path.lexists(shell_json):
     fail(shell_json + " is missing; run 'omarchy refresh shell' or place any widget on the bar first")
-check_owned(shell_json, "file")
-config = json.loads(read(shell_json))
+shell_orig_bytes, shell_mode, shell_fp = read_owned_file(shell_json)
+if mode == "apply" and expected_shell_sha and shell_fp[4] != expected_shell_sha:
+    fail(shell_json + " changed concurrently during installation; re-run ./install.sh --indicator")
+try:
+    config = json.loads(shell_orig_bytes.decode("utf-8"))
+except (UnicodeDecodeError, ValueError) as exc:
+    fail(shell_json + " is not valid JSON: " + str(exc))
 layout = config.get("bar", {}).get("layout", {})
 if not isinstance(layout, dict):
     fail("bar.layout in " + shell_json + " is not an object")
@@ -471,14 +668,124 @@ if not any(isinstance(p, dict) and p.get("id") == plugin_id for p in plugins):
     plugins.append({"id": plugin_id})
 
 if mode == "check":
+    print(shell_fp[4])
     sys.exit(0)
 
-# Each file is replaced atomically, one after another.
-for fname in INDICATOR_FILES:
-    write_atomic(os.path.join(cdir, "indicators", fname), read(os.path.join(indicator_dir, fname)), 0o644)
-write_atomic(qml_path, qml, stat.S_IMODE(os.stat(qml_path).st_mode))
-write_atomic(manifest_path, json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", stat.S_IMODE(os.stat(manifest_path).st_mode))
-write_atomic(shell_json, json.dumps(config, indent=2, ensure_ascii=False) + "\n", stat.S_IMODE(os.stat(shell_json).st_mode))
+plan = list(indicator_plan)
+qml_new_bytes = qml.encode("utf-8")
+if qml_new_bytes != qml_orig_bytes:
+    plan.append({
+        "path": qml_path,
+        "data": qml_new_bytes,
+        "mode": qml_mode,
+        "existed": True,
+        "orig_bytes": qml_orig_bytes,
+        "orig_mode": qml_mode,
+        "orig_fp": qml_fp,
+    })
+manifest_new_bytes = (json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+if manifest_new_bytes != manifest_orig_bytes:
+    plan.append({
+        "path": manifest_path,
+        "data": manifest_new_bytes,
+        "mode": manifest_mode,
+        "existed": True,
+        "orig_bytes": manifest_orig_bytes,
+        "orig_mode": manifest_mode,
+        "orig_fp": manifest_fp,
+    })
+shell_new_bytes = (json.dumps(config, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+if shell_new_bytes != shell_orig_bytes:
+    plan.append({
+        "path": shell_json,
+        "data": shell_new_bytes,
+        "mode": shell_mode,
+        "existed": True,
+        "orig_bytes": shell_orig_bytes,
+        "orig_mode": shell_mode,
+        "orig_fp": shell_fp,
+    })
+
+def verify_unchanged(entry):
+    path = entry["path"]
+    if not entry["existed"]:
+        if os.path.lexists(path):
+            raise RuntimeError(path + " appeared concurrently during installation")
+        return
+    _, _, cur_fp = read_owned_file(path)
+    if cur_fp != entry["orig_fp"]:
+        raise RuntimeError(path + " changed concurrently during installation")
+
+def rollback(applied_entries):
+    errors = []
+    for entry in reversed(applied_entries):
+        try:
+            expected_fp = entry.get("installed_fp")
+            if expected_fp is not None:
+                try:
+                    _, _, cur_fp = read_owned_file(entry["path"])
+                except SystemExit as exc:
+                    errors.append(f"preserving {entry['path']} after concurrent change ({exc})")
+                    continue
+                if cur_fp != expected_fp:
+                    errors.append(f"preserving {entry['path']} (modified concurrently after write)")
+                    continue
+            if entry["existed"]:
+                write_atomic_bytes(entry["path"], entry["orig_bytes"], entry["orig_mode"])
+            else:
+                try:
+                    os.unlink(entry["path"])
+                except FileNotFoundError:
+                    pass
+        except BaseException as exc:
+            errors.append(f"{entry['path']}: {exc}")
+    return errors
+
+staged = []
+applied = []
+try:
+    for entry in plan:
+        entry["tmp"] = stage_bytes(entry["path"], entry["data"], entry["mode"])
+        staged.append(entry)
+    for entry in plan:
+        verify_unchanged(entry)
+    if shell_new_bytes == shell_orig_bytes:
+        _, _, cur_shell_fp = read_owned_file(shell_json)
+        if cur_shell_fp != shell_fp:
+            raise RuntimeError(shell_json + " changed concurrently during installation")
+    for entry in plan:
+        verify_unchanged(entry)
+        os.replace(entry["tmp"], entry["path"])
+        entry["tmp"] = None
+        st_new = os.lstat(entry["path"])
+        entry["installed_fp"] = (st_new.st_dev, st_new.st_ino, st_new.st_size, st_new.st_mtime_ns, sha256_hex(entry["data"]))
+        applied.append(entry)
+    managed_all[clone_id] = new_managed_clone
+    save_managed_hashes(managed_all)
+except BaseException as exc:
+    for entry in staged:
+        tmp = entry.get("tmp")
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+    rb_errors = rollback(applied)
+    msg = str(exc)
+    if msg.startswith("install.sh --indicator: "):
+        msg = msg[len("install.sh --indicator: "):]
+    if rb_errors:
+        fail(f"{msg} (rollback errors: {'; '.join(rb_errors)})")
+    fail(msg)
+finally:
+    if lock_fd >= 0:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
+
+for fname in preserved_custom:
+    print("install.sh --indicator: preserving customized indicators/" + fname, file=sys.stderr)
 PY
 }
 
@@ -500,7 +807,7 @@ print(ids[0] if len(ids) == 1 else "")
     echo "Need exactly one enabled clone of omarchy.indicators: run 'omarchy plugin clone omarchy.indicators' first" >&2
     exit 1
   fi
-  indicator_edit check
+  shell_sha="$(indicator_edit check)"
 fi
 
 # Run from a checkout that is itself the installed folder (cloned straight
@@ -583,7 +890,7 @@ fi
 omarchy-shell shell rescanPlugins >/dev/null
 
 if [[ $mode == indicator ]]; then
-  indicator_edit apply
+  indicator_edit apply "$shell_sha"
   echo "Added the AudioClip indicator to $clone (replacing omarchy.indicators on the bar)"
 else
   # If AudioClip is already actively configured inside an enabled cloned

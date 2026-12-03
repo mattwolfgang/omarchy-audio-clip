@@ -2,6 +2,7 @@
 # Regression tests for install.sh --indicator against a temporary HOME and
 # fake omarchy/omarchy-shell commands.
 set -euo pipefail
+umask 022
 
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 work="$(mktemp -d)"
@@ -360,6 +361,153 @@ else
   else
     bad "multiline legacy clone was modified despite failing"
   fi
+fi
+
+# 6. Customized indicator files and their permissions are preserved; unmodified
+#    stock indicator files are upgraded while preserving their permissions;
+#    re-running upgrades unmodified managed shims while preserving modes.
+c6="$work/case6"
+setup_env "$c6"
+mkdir -p "$c6/omarchy/shell/plugins/bar/indicators"
+cat >"$c6/home/.config/omarchy/plugins/user.indicators/Indicators.qml" <<'QML'
+BarWidget {
+  id: root
+  readonly property var defaultIndicatorEntries: [ "PasswordlessSudo", "ScreenRecording", "StayAwake" ]
+  readonly property bool revealInactiveIndicators: alwaysShowIndicators || hoverRevealHeld
+  ShellIpc { target: "omarchy.indicators" }
+  Item { objectName: "hiddenBlockZone" }
+}
+QML
+printf '// stock Dnd indicator\nItem {}\n' >"$c6/omarchy/shell/plugins/bar/indicators/Dnd.qml"
+cp "$c6/omarchy/shell/plugins/bar/indicators/Dnd.qml" "$c6/home/.config/omarchy/plugins/user.indicators/indicators/Dnd.qml"
+chmod 0600 "$c6/home/.config/omarchy/plugins/user.indicators/indicators/Dnd.qml"
+
+printf '// custom StayAwake component\nItem { property string custom: "mine" }\n' \
+  >"$c6/home/.config/omarchy/plugins/user.indicators/indicators/StayAwake.qml"
+chmod 0600 "$c6/home/.config/omarchy/plugins/user.indicators/indicators/StayAwake.qml"
+
+printf '// custom AudioClip component\nItem { property string custom: "mine" }\n' \
+  >"$c6/home/.config/omarchy/plugins/user.indicators/indicators/AudioClip.qml"
+chmod 0600 "$c6/home/.config/omarchy/plugins/user.indicators/indicators/AudioClip.qml"
+
+HOME="$c6/home" OMARCHY_PATH="$c6/omarchy" PATH="$c6/bin:$PATH" \
+  bash "$repo/install.sh" --indicator >/dev/null 2>"$c6/stderr.txt"
+
+ind6="$c6/home/.config/omarchy/plugins/user.indicators/indicators"
+if grep -q 'custom: "mine"' "$ind6/StayAwake.qml" && [[ $(stat -c '%a' "$ind6/StayAwake.qml") == 600 ]] \
+   && grep -q 'custom: "mine"' "$ind6/AudioClip.qml" && [[ $(stat -c '%a' "$ind6/AudioClip.qml") == 600 ]]; then
+  pass "customized indicator files and 0600 modes are preserved"
+else
+  bad "customized indicator files or modes were overwritten"
+fi
+
+if cmp -s "$repo/indicator/Dnd.qml" "$ind6/Dnd.qml" && [[ $(stat -c '%a' "$ind6/Dnd.qml") == 600 ]]; then
+  pass "unmodified stock indicator is upgraded while preserving 0600 mode"
+else
+  bad "unmodified stock indicator was not upgraded or lost its 0600 mode"
+fi
+
+if cmp -s "$repo/indicator/NightLight.qml" "$ind6/NightLight.qml" && cmp -s "$repo/indicator/RemoteSession.qml" "$ind6/RemoteSession.qml"; then
+  pass "missing indicator shims are installed"
+else
+  bad "missing indicator shims were not installed"
+fi
+
+# 7. Concurrent shell.json modification between check and apply is detected;
+#    shell.json's concurrent edit is kept and clone files remain untouched.
+c7="$work/case7"
+setup_env "$c7"
+cat >"$c7/home/.config/omarchy/plugins/user.indicators/Indicators.qml" <<'QML'
+BarWidget {
+  id: root
+  readonly property var defaultIndicatorEntries: [ "PasswordlessSudo", "ScreenRecording", "StayAwake" ]
+  readonly property bool revealInactiveIndicators: alwaysShowIndicators || hoverRevealHeld
+  ShellIpc { target: "omarchy.indicators" }
+  Item { objectName: "hiddenBlockZone" }
+}
+QML
+cat >"$c7/bin/omarchy-shell" <<SH
+#!/usr/bin/env bash
+if [[ \$1 == shell && \$2 == rescanPlugins ]]; then
+  python3 -I - "$c7/home/.config/omarchy/shell.json" <<'PY'
+import json, sys
+p = sys.argv[1]
+d = json.load(open(p))
+d["concurrentEdit"] = True
+open(p, "w").write(json.dumps(d, indent=2) + "\n")
+PY
+fi
+exit 0
+SH
+chmod 0755 "$c7/bin/omarchy-shell"
+
+if HOME="$c7/home" OMARCHY_PATH="$c7/omarchy" PATH="$c7/bin:$PATH" \
+  bash "$repo/install.sh" --indicator >/dev/null 2>&1; then
+  bad "concurrent shell.json edit should abort install.sh --indicator"
+else
+  if grep -q '"concurrentEdit": true' "$c7/home/.config/omarchy/shell.json" \
+     && ! grep -q '"AudioClip"' "$c7/home/.config/omarchy/plugins/user.indicators/Indicators.qml" \
+     && [[ ! -e "$c7/home/.config/omarchy/plugins/user.indicators/indicators/AudioClip.qml" ]]; then
+    pass "concurrent shell.json edit aborts cleanly without partial conversion"
+  else
+    bad "concurrent shell.json edit clobbered config or left partial conversion"
+  fi
+fi
+
+# 8. Write failure during apply (e.g. unwritable ~/.config/omarchy for shell.json)
+#    aborts cleanly with zero partial edits to Indicators.qml, manifest.json, or indicators/.
+c8="$work/case8"
+setup_env "$c8"
+cat >"$c8/home/.config/omarchy/plugins/user.indicators/Indicators.qml" <<'QML'
+BarWidget {
+  id: root
+  readonly property var defaultIndicatorEntries: [ "PasswordlessSudo", "ScreenRecording", "StayAwake" ]
+  readonly property bool revealInactiveIndicators: alwaysShowIndicators || hoverRevealHeld
+  ShellIpc { target: "omarchy.indicators" }
+  Item { objectName: "hiddenBlockZone" }
+}
+QML
+cat >"$c8/bin/omarchy-shell" <<SH
+#!/usr/bin/env bash
+if [[ \$1 == shell && \$2 == rescanPlugins ]]; then
+  chmod 0555 "$c8/home/.config/omarchy"
+fi
+exit 0
+SH
+chmod 0755 "$c8/bin/omarchy-shell"
+
+if HOME="$c8/home" OMARCHY_PATH="$c8/omarchy" PATH="$c8/bin:$PATH" \
+  bash "$repo/install.sh" --indicator >/dev/null 2>&1; then
+  chmod 0755 "$c8/home/.config/omarchy"
+  bad "unwritable shell.json dir should fail apply"
+else
+  chmod 0755 "$c8/home/.config/omarchy"
+  if ! grep -q '"AudioClip"' "$c8/home/.config/omarchy/plugins/user.indicators/Indicators.qml" \
+     && ! grep -q '"AudioClip"' "$c8/home/.config/omarchy/plugins/user.indicators/manifest.json" \
+     && [[ ! -e "$c8/home/.config/omarchy/plugins/user.indicators/indicators/AudioClip.qml" ]]; then
+    pass "apply write failure leaves clone and shell.json untouched"
+  else
+    bad "apply write failure left partial changes in clone"
+  fi
+fi
+
+# 9. Indicator state-read failure resilience and service retry checks.
+if python3 -I - "$repo/indicator/AudioClip.qml" "$repo/Service.qml" <<'PY'
+import sys
+ind = open(sys.argv[1]).read()
+svc = open(sys.argv[2]).read()
+assert "property bool stateUnknown: false" in ind
+assert "active: recording || stateUnknown" in ind
+assert "retryTimer.restart()" in ind
+assert 'else if (exitCode === 0 && text === "idle")' in ind
+assert "function handleStateFailure()" in ind
+assert "indicatorRefreshRetry" in svc
+assert "indicatorRefreshProc" in svc
+PY
+then
+  pass "AudioClip.qml keeps visible state on failed reads with retry and Service.qml retries IPC notify"
+else
+  bad "AudioClip.qml or Service.qml missing failure resilience invariants"
 fi
 
 exit "$fail"
