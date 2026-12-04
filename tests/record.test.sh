@@ -24,7 +24,9 @@ chmod +x "$work/bin/pw-record"
 
 export HOME="$work/home"
 export XDG_CONFIG_HOME="$HOME/.config"
+export XDG_STATE_HOME="$HOME/.local/state"
 unset OMARCHY_AUDIO_CLIP_DIR
+unset OMARCHY_AUDIO_CLIP_STATE_DIR
 export PATH="$work/bin:$PATH"
 [[ $(command -v pw-record) == "$work/bin/pw-record" ]] || { echo "fake pw-record not first on PATH" >&2; exit 1; }
 
@@ -123,7 +125,11 @@ check "symlinked ancestor refused before mkdir (exit 4)" '[[ $? -eq 4 && ! -e "$
 OMARCHY_AUDIO_CLIP_DIR="$work/new"$'\n'"line" bash "$script" folder >/dev/null 2>&1
 check "folder name with newline refused (exit 4)" '[[ $? -eq 4 && ! -e $work/new ]]'
 
-# Abrupt SIGKILL of record.sh still terminates a stubborn pw-record that ignores SIGINT/SIGTERM.
+# Abrupt SIGKILL of record.sh still terminates a stubborn pw-record that ignores SIGINT/SIGTERM,
+# and while the detached supervisor is shutting down, probe reports active and a second record
+# is refused with exit 5 until the supervisor releases recorder.lock.
+probe_before=$(bash "$script" probe)
+check "probe reports idle before recording" '[[ $probe_before == "idle" ]]'
 cat >"$work/bin/pw-record" <<'EOF'
 #!/usr/bin/env bash
 for last; do :; done
@@ -139,6 +145,11 @@ for _ in $(seq 50); do [[ -s "$work/stubborn.pid" ]] && break; sleep 0.05; done
 spid=$(cat "$work/stubborn.pid" 2>/dev/null || echo "")
 kill -KILL "$kpid" 2>/dev/null || true
 wait "$kpid" 2>/dev/null || true
+probe_during=$(bash "$script" probe)
+check "probe reports active while detached supervisor is still shutting down" '[[ $probe_during =~ ^active\ [0-9]+$ ]]'
+bash "$script" record 60 >/dev/null 2>&1
+second_rc=$?
+check "second record is refused (exit 5) while previous supervisor still holds lock" '[[ $second_rc -eq 5 ]]'
 alive=1
 for _ in $(seq 70); do
   if [[ -n $spid ]] && ! kill -0 "$spid" 2>/dev/null; then
@@ -148,6 +159,13 @@ for _ in $(seq 70); do
   sleep 0.1
 done
 check "abrupt SIGKILL of record.sh still terminates stubborn pw-record" '[[ -n $spid && $alive -eq 0 ]]'
+probe_after=""
+for _ in $(seq 20); do
+  probe_after=$(bash "$script" probe)
+  [[ $probe_after == "idle" ]] && break
+  sleep 0.1
+done
+check "probe returns to idle once supervisor finishes shutdown" '[[ $probe_after == "idle" ]]'
 
 # Missing pw-record.
 rm "$work/bin/pw-record"

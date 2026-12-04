@@ -16,12 +16,27 @@ BarWidget {
   // Looked up again on a timer because services load asynchronously and are
   // replaced when plugins hot-reload.
   property var service: null
+  property var registeredService: null
 
   function bindService() {
     var host = root.bar && root.bar.shell ? root.bar.shell : null
     var found = host && typeof host.serviceFor === "function"
       ? host.serviceFor("io.github.mattwolfgang.audio-clip-recorder") : null
     if (found !== root.service) root.service = found
+  }
+
+  onServiceChanged: {
+    if (root.registeredService && typeof root.registeredService.unregisterWidget === "function")
+      root.registeredService.unregisterWidget()
+    root.registeredService = root.service
+    if (root.registeredService && typeof root.registeredService.registerWidget === "function")
+      root.registeredService.registerWidget()
+  }
+
+  Component.onDestruction: {
+    if (root.registeredService && typeof root.registeredService.unregisterWidget === "function")
+      root.registeredService.unregisterWidget()
+    root.registeredService = null
   }
 
   readonly property bool recording: service ? service.recording === true : false

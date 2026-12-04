@@ -491,11 +491,12 @@ else
   fi
 fi
 
-# 9. Indicator state-read failure resilience and service retry checks.
-if python3 -I - "$repo/indicator/AudioClip.qml" "$repo/Service.qml" <<'PY'
+# 9. Indicator state-read failure resilience, v2 handshake, and cross-reload lock probe checks.
+if python3 -I - "$repo/indicator/AudioClip.qml" "$repo/Service.qml" "$repo/BarWidget.qml" <<'PY'
 import sys
 ind = open(sys.argv[1]).read()
 svc = open(sys.argv[2]).read()
+bar = open(sys.argv[3]).read()
 assert "property bool stateUnknown: false" in ind
 assert "active: recording || stateUnknown" in ind
 assert "retryTimer.restart()" in ind
@@ -503,13 +504,20 @@ assert 'else if (exitCode === 0 && text === "idle")' in ind
 assert "function handleStateFailure()" in ind
 assert "id: reconcileTimer" in ind
 assert "running: !root.stateUnknown" in ind
+assert 'function version(): string { return "2" }' in ind
+assert "stateV2" in ind
 assert "indicatorRefreshRetry" in svc
 assert "indicatorRefreshProc" in svc
+assert "function stateV2(): string" in svc
+assert "id: indicatorCheckProc" in svc
+assert "id: lockProbeProc" in svc
+assert "property bool lingeringRecording: false" in svc
+assert "registerWidget()" in bar and "unregisterWidget()" in bar
 PY
 then
-  pass "AudioClip.qml keeps visible state on failed reads with retry and Service.qml retries IPC notify"
+  pass "AudioClip.qml v2 handshake, failure resilience, and Service.qml cross-reload lock probe invariants hold"
 else
-  bad "AudioClip.qml or Service.qml missing failure resilience invariants"
+  bad "AudioClip.qml, Service.qml, or BarWidget.qml missing invariants"
 fi
 
 exit "$fail"

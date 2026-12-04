@@ -107,6 +107,8 @@ BarIndicator {
   ShellIpc {
     target: "audio-clip-recorder.indicator"
 
+    function version(): string { return "2" }
+
     function refresh(): void {
       if (root.indicatorHost && typeof root.indicatorHost.broadcast === "function")
         root.indicatorHost.broadcast("refresh")
@@ -129,8 +131,9 @@ BarIndicator {
   Process {
     id: stateProc
     property bool sawExit: false
-    // head caps the reply before the shell buffers any of it.
-    command: ["bash", "-c", "set -o pipefail; timeout -k 1 2 omarchy-shell \"$1\" state | head -c 64", "bash", root.ipcTarget]
+    // head caps the reply before the shell buffers any of it. Calls stateV2 so
+    // Service.qml knows an up-to-date idle-reconciling indicator is active.
+    command: ["bash", "-c", "set -o pipefail; timeout -k 1 2 omarchy-shell \"$1\" stateV2 | head -c 64", "bash", root.ipcTarget]
     stdout: StdioCollector { id: stateOut }
     onRunningChanged: {
       if (running) {

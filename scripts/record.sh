@@ -18,6 +18,7 @@ set -euo pipefail
 umask 077
 
 exec python3 -I - "$@" <<'PY'
+import ctypes
 import datetime
 import errno
 import fcntl
@@ -79,7 +80,7 @@ def _trusted_final_dir(st):
     )
 
 
-def open_safe_dir(raw_path, create=False, require_final_owned=True):
+def open_safe_dir(raw_path, create=False, require_final_owned=True, allow_missing=False):
     """Walk raw_path from '/' using O_DIRECTORY|O_NOFOLLOW dirfds, validating
     every ancestor before creating or opening children."""
     if not raw_path or not raw_path.startswith("/"):
@@ -104,6 +105,8 @@ def open_safe_dir(raw_path, create=False, require_final_owned=True):
                 next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=cur_fd)
             except FileNotFoundError:
                 if not create:
+                    if allow_missing:
+                        return stripped, -1
                     die(f"unusable clips folder: {stripped}", 4)
                 pst = os.fstat(cur_fd)
                 if not _trusted_ancestor(pst):
@@ -184,6 +187,84 @@ def clips_dir_path():
     if override is not None and override != "":
         return override
     return os.path.join(music_dir(), "Clips")
+
+
+def state_dir_path():
+    override = os.environ.get("OMARCHY_AUDIO_CLIP_STATE_DIR")
+    if override is not None and override != "":
+        return override
+    xdg = os.environ.get("XDG_STATE_HOME", "")
+    if xdg.startswith("/"):
+        return os.path.join(xdg, "omarchy-audio-clip")
+    home = os.environ.get("HOME", "")
+    if not home or not home.startswith("/"):
+        die("HOME is not set", 4)
+    return os.path.join(home, ".local", "state", "omarchy-audio-clip")
+
+
+def open_recorder_lock(create):
+    sdir = state_dir_path()
+    _, sfd = open_safe_dir(sdir, create=create, allow_missing=not create)
+    if sfd < 0:
+        return -1
+    lfd = -1
+    try:
+        flags = (os.O_RDWR | os.O_CREAT) if create else os.O_RDONLY
+        try:
+            lfd = os.open("recorder.lock", flags | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o600, dir_fd=sfd)
+        except FileNotFoundError:
+            if not create:
+                return -1
+            raise
+        st = os.fstat(lfd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != UID:
+            die("recorder.lock is not a regular file owned by you", 4)
+        if create and (st.st_mode & 0o777) != 0o600:
+            os.fchmod(lfd, 0o600)
+        # Keep lock_fd off fd 3 so cmd_record's dup2(clip_fd, 3) for /dev/fd/3
+        # never clobbers the supervisor lock descriptor.
+        if lfd == 3:
+            new_lfd = fcntl.fcntl(lfd, fcntl.F_DUPFD_CLOEXEC, 4)
+            os.close(lfd)
+            lfd = new_lfd
+        out = lfd
+        lfd = -1
+        return out
+    finally:
+        if lfd >= 0:
+            os.close(lfd)
+        os.close(sfd)
+
+
+def cmd_probe():
+    signal.alarm(5)
+    lfd = open_recorder_lock(create=False)
+    if lfd < 0:
+        signal.alarm(0)
+        print("idle")
+        return
+    try:
+        try:
+            fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                try:
+                    raw = os.read(lfd, 32).decode("ascii", errors="replace").strip()
+                except OSError:
+                    raw = ""
+                ts = raw if re.fullmatch(r"\d{1,15}", raw) else "0"
+                signal.alarm(0)
+                print(f"active {ts}")
+                return
+            die("could not probe recorder lock", 4)
+        try:
+            fcntl.flock(lfd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        signal.alarm(0)
+        print("idle")
+    finally:
+        os.close(lfd)
 
 
 def cmd_folder():
@@ -283,6 +364,25 @@ def cmd_record(max_arg):
     if not shutil.which("pw-record"):
         die("pw-record not found", 3)
 
+    # Acquire the single-instance cross-reload recorder lock BEFORE creating
+    # any clip or starting pw-record. The detached supervisor holds this lock
+    # until pw-record has completely exited, so an abrupt shell reload can
+    # never report idle or start a second capture while shutdown is in progress.
+    lock_fd = open_recorder_lock(create=True)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        os.close(lock_fd)
+        if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+            die("a previous recording is still shutting down", 5)
+        die("could not lock recorder state", 4)
+    try:
+        os.lseek(lock_fd, 0, os.SEEK_SET)
+        os.ftruncate(lock_fd, 0)
+        os.write(lock_fd, f"{int(time.time() * 1000)}\n".encode("ascii"))
+    except OSError:
+        pass
+
     dir_path, dir_fd = open_safe_dir(clips_dir_path(), create=True)
     clip_fd = -1
     name = ""
@@ -351,6 +451,11 @@ def cmd_record(max_arg):
             os.close(ctrl_w)
             os.close(status_r)
             os.setsid()
+            # Detach stderr from Quickshell's pipe so an abrupt unload cannot
+            # SIGPIPE pw-record while it finalizes the WAV header.
+            devnull_err = os.open(os.devnull, os.O_WRONLY | os.O_CLOEXEC)
+            os.dup2(devnull_err, 2)
+            os.close(devnull_err)
             signal.signal(signal.SIGINT, signal.SIG_IGN)
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
 
@@ -360,11 +465,20 @@ def cmd_record(max_arg):
                 exit_code = 130
                 os._exit(exit_code)
 
+            sup_pid = os.getpid()
+
             def _rec_setup():
                 os.setsid()
                 signal.signal(signal.SIGINT, signal.SIG_DFL)
                 signal.signal(signal.SIGTERM, signal.SIG_DFL)
                 signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGINT, signal.SIGTERM})
+                # Ask the kernel for SIGINT if the supervisor itself dies unexpectedly.
+                try:
+                    ctypes.CDLL("libc.so.6").prctl(1, int(signal.SIGINT), 0, 0, 0)
+                except OSError:
+                    pass
+                if os.getppid() != sup_pid:
+                    os.kill(os.getpid(), signal.SIGINT)
 
             cmd = [
                 "pw-record", "--container", "wav",
@@ -372,11 +486,15 @@ def cmd_record(max_arg):
                 "-P", '{ node.name = "audio-clip-recorder" node.description = "Audio Clip Recorder" }',
                 "--", "/dev/fd/3",
             ]
+            # Inherit lock_fd into pw-record too so recorder.lock remains held
+            # for the entire lifetime of pw-record even if the supervisor dies.
+            os.set_inheritable(lock_fd, True)
             rec_proc = subprocess.Popen(
                 cmd,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
-                pass_fds=(3,),
+                stderr=subprocess.DEVNULL,
+                pass_fds=(3, lock_fd),
                 close_fds=True,
                 preexec_fn=_rec_setup,
             )
@@ -462,7 +580,7 @@ def cmd_record(max_arg):
                 os.write(status_w, f"{exit_code}\n".encode("ascii"))
             except OSError:
                 pass
-            for fd in (3, ctrl_r, status_w):
+            for fd in (3, lock_fd, ctrl_r, status_w):
                 try:
                     os.close(fd)
                 except OSError:
@@ -470,7 +588,9 @@ def cmd_record(max_arg):
             os._exit(exit_code)
 
     # Parent: holds ctrl_w open until stopped (or until SIGKILLed by Quickshell).
+    # Close lock_fd in the parent so only the detached supervisor owns the lock.
     os.close(3)
+    os.close(lock_fd)
     os.close(ctrl_r)
     os.close(status_w)
 
@@ -527,6 +647,8 @@ elif cmd == "folder":
     cmd_folder()
 elif cmd == "open-folder":
     cmd_open_folder()
+elif cmd == "probe":
+    cmd_probe()
 else:
-    die("usage: record.sh record <max-seconds> | discard <path> | folder | open-folder", 2)
+    die("usage: record.sh record <max-seconds> | discard <path> | folder | open-folder | probe", 2)
 PY
