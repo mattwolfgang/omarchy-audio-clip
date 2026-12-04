@@ -17,8 +17,10 @@ import "../../io.github.mattwolfgang.audio-clip-recorder"
 // the indicators widget, so it talks to the recorder the way the screen
 // recording indicator talks to its recorder: it asks for the state over IPC
 // when the indicators are refreshed, and the recorder refreshes them each
-// time it starts or stops. When a read fails, it keeps a visible recording or
-// unknown-state indication and retries with bounded backoff until state is
+// time it starts or stops. A bounded 5-second reconciliation check also runs
+// independently while idle or recording so a missed notification cannot leave
+// an active recording hidden. When a read fails, it keeps a visible recording
+// or unknown-state indication and retries with bounded backoff until state is
 // confirmed.
 BarIndicator {
   id: root
@@ -76,7 +78,9 @@ BarIndicator {
   }
 
   function call(method) {
-    Quickshell.execDetached(["timeout", "-k", "1", "5", "omarchy-shell", root.ipcTarget, method])
+    if (actionProc.running) return
+    actionProc.command = ["bash", "-c", "timeout -k 1 5 omarchy-shell \"$1\" \"$2\"; rc=$?; exit $rc", "bash", root.ipcTarget, method]
+    actionProc.running = true
   }
 
   active: recording || stateUnknown
@@ -115,6 +119,9 @@ BarIndicator {
     target: root.indicatorHost
     ignoreUnknownSignals: true
     function onRefreshRequested() { root.refresh() }
+    function onRevealInactiveIndicatorsChanged() {
+      if (root.indicatorHost && root.indicatorHost.revealInactiveIndicators) root.refresh()
+    }
   }
 
   // Answers "recording <start time in ms>" or "idle", read with a deadline
@@ -161,6 +168,10 @@ BarIndicator {
     }
   }
 
+  Process {
+    id: actionProc
+  }
+
   // Bounded backoff retry whenever a state read failed or returned invalid data.
   Timer {
     id: retryTimer
@@ -169,13 +180,14 @@ BarIndicator {
     onTriggered: root.refresh()
   }
 
-  // Periodic reconciliation while recording so a missed stop notification
-  // cannot leave the indicator stuck indefinitely.
+  // Bounded periodic reconciliation while idle or recording so a missed
+  // start/stop IPC notification cannot leave an active recording hidden or
+  // stuck indefinitely.
   Timer {
-    id: recordingReconcileTimer
-    interval: 15000
+    id: reconcileTimer
+    interval: 5000
     repeat: true
-    running: root.recording && !root.stateUnknown
+    running: !root.stateUnknown
     onTriggered: root.refresh()
   }
 
@@ -219,8 +231,16 @@ BarIndicator {
     if (code === Qt.RightButton) {
       root.call("openFolder")
     } else if (code === Qt.LeftButton) {
-      root.call("toggle")
-      postActionTimer.restart()
+      if (root.recording) {
+        root.call("stop")
+        postActionTimer.restart()
+      } else if (root.stateUnknown) {
+        // Never send toggle/start while state is unconfirmed; refresh instead.
+        root.refresh()
+      } else {
+        root.call("start")
+        postActionTimer.restart()
+      }
     }
   }
 }

@@ -11,10 +11,10 @@
 #                                    omarchy.indicators), replacing the
 #                                    built-in omarchy.indicators on the bar
 #                                    with one shared hover-reveal group. Also
-#                                    installs IPC/state-file shims for Stay
-#                                    Awake, Do Not Disturb, Night Light, and
-#                                    Remote Session so every indicator works
-#                                    in the clone.
+#                                    installs IPC/probe shims for Stay Awake,
+#                                    Do Not Disturb, Night Light, and Remote
+#                                    Session so every indicator works in the
+#                                    clone.
 set -euo pipefail
 umask 022
 
@@ -33,7 +33,9 @@ indicator_edit() {
   python3 -I - "$1" "$HOME/.config/omarchy/plugins/$clone" "$src/indicator" "$id" \
     "$HOME/.config/omarchy/shell.json" "${OMARCHY_PATH:-/usr/share/omarchy}" \
     "$HOME/.local/state/omarchy-audio-clip" "${2:-}" <<'PY'
-import fcntl, hashlib, json, os, re, stat, sys, tempfile
+import fcntl, hashlib, json, os, re, secrets, signal, stat, sys, tempfile, unicodedata
+
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
 
 mode, cdir, indicator_dir, plugin_id, shell_json, omarchy_path, state_dir, expected_shell_sha = sys.argv[1:9]
 clone_id = os.path.basename(cdir)
@@ -72,24 +74,88 @@ KNOWN_PRIOR_SHIM_HASHES = {
 
 uid = os.getuid()
 
+def term_safe(value):
+    out = []
+    for ch in str(value):
+        code = ord(ch)
+        if code < 32 or code == 127 or (0x80 <= code <= 0x9F) or unicodedata.category(ch) == "Cf":
+            out.append(f"\\x{code:02x}" if code < 256 else f"\\u{code:04x}")
+        else:
+            out.append(ch)
+    return "".join(out)
+
 def fail(message):
-    sys.exit("install.sh --indicator: " + message)
+    sys.exit("install.sh --indicator: " + term_safe(message))
 
 def sha256_hex(data):
     return hashlib.sha256(data).hexdigest()
 
-def check_owned_dir(path):
+_pinned_dir_fds = {}
+
+def open_pinned_dir(path, create=False, create_mode=0o755):
+    """Walk path from '/' using O_DIRECTORY|O_NOFOLLOW dirfds, validating every
+    ancestor, and cache the pinned descriptor for safe dir_fd operations."""
+    norm = os.path.abspath(path)
+    if norm in _pinned_dir_fds:
+        return _pinned_dir_fds[norm]
+    parts = [p for p in norm.split("/") if p]
+    cur_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
-        st = os.lstat(path)
-    except FileNotFoundError:
-        fail(path + " is missing")
-    if not stat.S_ISDIR(st.st_mode) or st.st_uid != uid or st.st_mode & 0o022:
-        fail(path + " must be a directory owned by you and writable only by you")
+        for idx, part in enumerate(parts):
+            is_last = idx == len(parts) - 1
+            try:
+                next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=cur_fd)
+            except FileNotFoundError:
+                if not create:
+                    fail(norm + " is missing")
+                os.mkdir(part, create_mode, dir_fd=cur_fd)
+                next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=cur_fd)
+            except OSError as exc:
+                fail(norm + " is not a safe directory: " + str(exc))
+            os.close(cur_fd)
+            cur_fd = next_fd
+            st = os.fstat(cur_fd)
+            if is_last:
+                if not stat.S_ISDIR(st.st_mode) or st.st_uid != uid or (st.st_mode & 0o022):
+                    fail(norm + " must be a directory owned by you and writable only by you")
+            else:
+                if not stat.S_ISDIR(st.st_mode) or st.st_uid not in (0, uid):
+                    fail(norm + " has an untrusted parent directory")
+                if (st.st_mode & 0o022) and not (st.st_uid == 0 and (st.st_mode & stat.S_ISVTX)):
+                    fail(norm + " has a parent directory writable by others")
+        _pinned_dir_fds[norm] = cur_fd
+        cur_fd = -1
+        return _pinned_dir_fds[norm]
+    finally:
+        if cur_fd >= 0:
+            os.close(cur_fd)
+
+def _safe_dir_chain(path, uid, allow_symlinks=False):
+    cur = os.path.dirname(os.path.abspath(path))
+    while True:
+        st_dir = os.lstat(cur)
+        if allow_symlinks and stat.S_ISLNK(st_dir.st_mode):
+            if st_dir.st_uid not in (0, uid):
+                return False
+        else:
+            if not stat.S_ISDIR(st_dir.st_mode) or st_dir.st_uid not in (0, uid):
+                return False
+            if (st_dir.st_mode & 0o022) and not (st_dir.st_uid == 0 and (st_dir.st_mode & stat.S_ISVTX)):
+                return False
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return True
+        cur = parent
+
+def check_owned_dir(path):
+    open_pinned_dir(path, create=False)
 
 def read_owned_file(path, limit=4 * 1024 * 1024):
+    dfd = open_pinned_dir(os.path.dirname(path), create=False)
+    name = os.path.basename(path)
     fd = -1
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dfd)
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_uid != uid or st.st_mode & 0o022:
             fail(path + " must be a regular file owned by you and writable only by you")
@@ -128,65 +194,70 @@ def read_source_bytes(path, limit=4 * 1024 * 1024):
     return data
 
 def stage_bytes(path, data, file_mode):
-    fd, tmp = tempfile.mkstemp(prefix=".audio-clip-", dir=os.path.dirname(path))
-    try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(data)
-            f.flush()
-        os.chmod(tmp, file_mode)
-        return tmp
-    except BaseException:
+    dfd = open_pinned_dir(os.path.dirname(path), create=False)
+    for _ in range(32):
+        tmp_name = ".audio-clip-" + secrets.token_hex(8)
+        fd = -1
         try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+            fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dfd)
+        except FileExistsError:
+            continue
+        try:
+            os.fchmod(fd, file_mode)
+            with os.fdopen(fd, "wb") as f:
+                fd = -1
+                f.write(data)
+                f.flush()
+            return (dfd, tmp_name)
+        except BaseException:
+            if fd >= 0:
+                os.close(fd)
+            try:
+                os.unlink(tmp_name, dir_fd=dfd)
+            except OSError:
+                pass
+            raise
+    fail("could not create temporary file in " + os.path.dirname(path))
 
 def write_atomic_bytes(path, data, file_mode):
-    tmp = stage_bytes(path, data, file_mode)
+    dfd, tmp_name = stage_bytes(path, data, file_mode)
     try:
-        os.replace(tmp, path)
+        os.replace(tmp_name, os.path.basename(path), src_dir_fd=dfd, dst_dir_fd=dfd)
     except BaseException:
         try:
-            os.unlink(tmp)
+            os.unlink(tmp_name, dir_fd=dfd)
         except OSError:
             pass
         raise
 
 def ensure_safe_state_dir(path):
-    parts = []
-    cur = os.path.abspath(path)
-    while not os.path.lexists(cur):
-        parent = os.path.dirname(cur)
-        if parent == cur:
-            break
-        parts.append(cur)
-        cur = parent
-    if not _safe_dir_chain(os.path.join(cur, "x"), uid, allow_symlinks=False):
-        fail(cur + " has an unsafe parent directory")
-    for d in reversed(parts):
-        os.mkdir(d, 0o700)
-    check_owned_dir(path)
+    open_pinned_dir(path, create=True, create_mode=0o700)
 
 def load_managed_hashes():
     path = os.path.join(state_dir, "managed-indicators.json")
-    if not os.path.lexists(path):
+    if not os.path.lexists(state_dir):
         return {}
+    dfd = open_pinned_dir(state_dir, create=False)
     fd = -1
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            fd = os.open("managed-indicators.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dfd)
+        except FileNotFoundError:
+            return {}
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_uid != uid or st.st_mode & 0o022:
-            return {}
+            fail(path + " must be a regular file owned by you and writable only by you")
         with os.fdopen(fd, "rb") as f:
             fd = -1
             raw = f.read(256 * 1024 + 1)
         if len(raw) > 256 * 1024:
-            return {}
+            fail(path + " exceeds size limit")
         parsed = json.loads(raw.decode("utf-8"))
-        return parsed if isinstance(parsed, dict) else {}
-    except (OSError, ValueError):
-        return {}
+        if not isinstance(parsed, dict):
+            fail(path + " is not a JSON object")
+        return parsed
+    except (OSError, ValueError) as exc:
+        fail(path + " could not be read or parsed: " + str(exc))
     finally:
         if fd >= 0:
             os.close(fd)
@@ -213,23 +284,6 @@ def insert_after(items, name, after):
     return out
 
 _stock_file_cache = {}
-
-def _safe_dir_chain(path, uid, allow_symlinks=False):
-    cur = os.path.dirname(path)
-    while True:
-        st_dir = os.lstat(cur)
-        if allow_symlinks and stat.S_ISLNK(st_dir.st_mode):
-            if st_dir.st_uid not in (0, uid):
-                return False
-        else:
-            if not stat.S_ISDIR(st_dir.st_mode) or st_dir.st_uid not in (0, uid):
-                return False
-            if (st_dir.st_mode & 0o022) and not (st_dir.st_uid == 0 and (st_dir.st_mode & stat.S_ISVTX)):
-                return False
-        parent = os.path.dirname(cur)
-        if parent == cur:
-            return True
-        cur = parent
 
 def read_stock_file(*rel_parts):
     if rel_parts in _stock_file_cache:
@@ -292,6 +346,7 @@ if mode == "apply":
 
 check_owned_dir(cdir)
 check_owned_dir(os.path.join(cdir, "indicators"))
+check_owned_dir(os.path.dirname(shell_json))
 qml_path = os.path.join(cdir, "Indicators.qml")
 manifest_path = os.path.join(cdir, "manifest.json")
 
@@ -666,6 +721,9 @@ if not isinstance(plugins, list):
     fail("plugins in " + shell_json + " is not a list")
 if not any(isinstance(p, dict) and p.get("id") == plugin_id for p in plugins):
     plugins.append({"id": plugin_id})
+disabled_plugins = config.get("disabledPlugins")
+if isinstance(disabled_plugins, list) and plugin_id in disabled_plugins:
+    config["disabledPlugins"] = [p for p in disabled_plugins if p != plugin_id]
 
 if mode == "check":
     print(shell_fp[4])
@@ -708,10 +766,14 @@ if shell_new_bytes != shell_orig_bytes:
 
 def verify_unchanged(entry):
     path = entry["path"]
+    dfd = open_pinned_dir(os.path.dirname(path), create=False)
+    name = os.path.basename(path)
     if not entry["existed"]:
-        if os.path.lexists(path):
-            raise RuntimeError(path + " appeared concurrently during installation")
-        return
+        try:
+            os.lstat(name, dir_fd=dfd)
+        except FileNotFoundError:
+            return
+        raise RuntimeError(path + " appeared concurrently during installation")
     _, _, cur_fp = read_owned_file(path)
     if cur_fp != entry["orig_fp"]:
         raise RuntimeError(path + " changed concurrently during installation")
@@ -720,21 +782,28 @@ def rollback(applied_entries):
     errors = []
     for entry in reversed(applied_entries):
         try:
+            dfd = open_pinned_dir(os.path.dirname(entry["path"]), create=False)
+            name = os.path.basename(entry["path"])
             expected_fp = entry.get("installed_fp")
-            if expected_fp is not None:
+            expected_sha = entry.get("installed_sha")
+            if expected_fp is not None or expected_sha is not None:
                 try:
-                    _, _, cur_fp = read_owned_file(entry["path"])
+                    cur_data, _, cur_fp = read_owned_file(entry["path"])
                 except SystemExit as exc:
                     errors.append(f"preserving {entry['path']} after concurrent change ({exc})")
                     continue
-                if cur_fp != expected_fp:
+                if expected_fp is not None:
+                    if cur_fp != expected_fp:
+                        errors.append(f"preserving {entry['path']} (modified concurrently after write)")
+                        continue
+                elif sha256_hex(cur_data) != expected_sha:
                     errors.append(f"preserving {entry['path']} (modified concurrently after write)")
                     continue
             if entry["existed"]:
                 write_atomic_bytes(entry["path"], entry["orig_bytes"], entry["orig_mode"])
             else:
                 try:
-                    os.unlink(entry["path"])
+                    os.unlink(name, dir_fd=dfd)
                 except FileNotFoundError:
                     pass
         except BaseException as exc:
@@ -755,19 +824,23 @@ try:
             raise RuntimeError(shell_json + " changed concurrently during installation")
     for entry in plan:
         verify_unchanged(entry)
-        os.replace(entry["tmp"], entry["path"])
+        entry["installed_sha"] = sha256_hex(entry["data"])
+        dfd, tmp_name = entry["tmp"]
+        target_name = os.path.basename(entry["path"])
+        os.replace(tmp_name, target_name, src_dir_fd=dfd, dst_dir_fd=dfd)
         entry["tmp"] = None
-        st_new = os.lstat(entry["path"])
-        entry["installed_fp"] = (st_new.st_dev, st_new.st_ino, st_new.st_size, st_new.st_mtime_ns, sha256_hex(entry["data"]))
         applied.append(entry)
+        st_new = os.lstat(target_name, dir_fd=dfd)
+        entry["installed_fp"] = (st_new.st_dev, st_new.st_ino, st_new.st_size, st_new.st_mtime_ns, entry["installed_sha"])
     managed_all[clone_id] = new_managed_clone
     save_managed_hashes(managed_all)
 except BaseException as exc:
     for entry in staged:
         tmp = entry.get("tmp")
         if tmp:
+            t_dfd, t_name = tmp
             try:
-                os.unlink(tmp)
+                os.unlink(t_name, dir_fd=t_dfd)
             except OSError:
                 pass
     rb_errors = rollback(applied)
@@ -783,22 +856,36 @@ finally:
             fcntl.flock(lock_fd, fcntl.LOCK_UN)
         finally:
             os.close(lock_fd)
+    for _dfd in _pinned_dir_fds.values():
+        try:
+            os.close(_dfd)
+        except OSError:
+            pass
 
 for fname in preserved_custom:
     print("install.sh --indicator: preserving customized indicators/" + fname, file=sys.stderr)
 PY
 }
 
-omarchy plugin validate "$src"
+safe_print() {
+  python3 -I -c '
+import sys, unicodedata
+def term_safe(v):
+    return "".join(f"\\x{ord(c):02x}" if ord(c) < 32 or ord(c) == 127 or 0x80 <= ord(c) <= 0x9F else (f"\\u{ord(c):04x}" if unicodedata.category(c) == "Cf" else c) for c in str(v))
+print(" ".join(term_safe(a) for a in sys.argv[1:]))
+' "$@"
+}
+
+timeout -k 1 30 omarchy plugin validate "$src"
 
 # The shell runs whatever is here, so only ever into a real directory.
 if [[ -L $dest || ( -e $dest && ! -d $dest ) ]]; then
-  echo "Refusing to install: $dest is not a plain directory" >&2
+  safe_print "Refusing to install:" "$dest" "is not a plain directory" >&2
   exit 1
 fi
 
 if [[ $mode == indicator ]]; then
-  clone="$(omarchy plugin list --json | python3 -I -c '
+  clone="$(timeout -k 1 30 omarchy plugin list --json | python3 -I -c '
 import json, sys
 ids = [p["id"] for p in json.load(sys.stdin) if p.get("clonedFrom") == "omarchy.indicators" and p.get("enabled")]
 print(ids[0] if len(ids) == 1 else "")
@@ -810,84 +897,401 @@ print(ids[0] if len(ids) == 1 else "")
   shell_sha="$(indicator_edit check)"
 fi
 
+dest_backup=""
+install_succeeded=0
+rollback_dest() {
+  if [[ -n $dest_backup && -f "$dest_backup/manifest.json" ]]; then
+    python3 -I - "$dest_backup/manifest.json" <<'PY'
+import hashlib, json, os, secrets, stat, sys, unicodedata
+uid = os.getuid()
+def term_safe(v):
+    return "".join(f"\\x{ord(c):02x}" if ord(c) < 32 or ord(c) == 127 or 0x80 <= ord(c) <= 0x9F else (f"\\u{ord(c):04x}" if unicodedata.category(c) == "Cf" else c) for c in str(v))
+def pin_dir(path):
+    parts = [p for p in os.path.abspath(path).split("/") if p]
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        for i, part in enumerate(parts):
+            nfd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+            os.close(fd); fd = nfd
+            st = os.fstat(fd)
+            if i == len(parts) - 1:
+                if not stat.S_ISDIR(st.st_mode) or st.st_uid != uid or (st.st_mode & 0o022):
+                    raise OSError("untrusted dir")
+            else:
+                if not stat.S_ISDIR(st.st_mode) or st.st_uid not in (0, uid):
+                    raise OSError("untrusted ancestor")
+                if (st.st_mode & 0o022) and not (st.st_uid == 0 and (st.st_mode & stat.S_ISVTX)):
+                    raise OSError("writable ancestor")
+        out = fd; fd = -1; return out
+    finally:
+        if fd >= 0: os.close(fd)
+
+m = json.load(open(sys.argv[1], encoding="utf-8"))
+errors = []
+for entry in reversed(m.get("files", [])):
+    dst = entry["dst"]
+    dfd = -1
+    try:
+        dfd = pin_dir(os.path.dirname(dst))
+        name = os.path.basename(dst)
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dfd)
+        except FileNotFoundError:
+            if not entry["existed"]:
+                continue
+            raise
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != uid:
+                errors.append(f"skipping {dst} (unexpected file type/owner)")
+                continue
+            with os.fdopen(fd, "rb") as f:
+                fd = -1
+                cur = f.read(4 * 1024 * 1024 + 1)
+        finally:
+            if fd >= 0: os.close(fd)
+        cur_sha = hashlib.sha256(cur).hexdigest()
+        if entry["existed"] and entry.get("orig_sha") and cur_sha == entry["orig_sha"]:
+            continue
+        if cur_sha != entry["sha"]:
+            errors.append(f"preserving {dst} (modified concurrently)")
+            continue
+        if entry["existed"] and entry.get("backup"):
+            orig = open(entry["backup"], "rb").read()
+            tmp = ".audio-clip-rb-" + secrets.token_hex(8)
+            tfd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dfd)
+            try:
+                os.fchmod(tfd, entry["orig_mode"])
+                with os.fdopen(tfd, "wb") as f:
+                    tfd = -1
+                    f.write(orig)
+                    f.flush()
+                os.replace(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
+            except BaseException:
+                if tfd >= 0: os.close(tfd)
+                try: os.unlink(tmp, dir_fd=dfd)
+                except OSError: pass
+                raise
+        else:
+            os.unlink(name, dir_fd=dfd)
+    except OSError as exc:
+        errors.append(f"{dst}: {exc}")
+    finally:
+        if dfd >= 0: os.close(dfd)
+for d in reversed(m.get("created_dirs", [])):
+    try:
+        os.rmdir(d)
+    except OSError:
+        pass
+if errors:
+    print("install.sh rollback warnings: " + term_safe("; ".join(errors)), file=sys.stderr)
+    sys.exit(1)
+PY
+  fi
+}
+
+cleanup_on_exit() {
+  local rc=$?
+  if (( install_succeeded == 0 )) && [[ -n $dest_backup && -f "$dest_backup/manifest.json" ]]; then
+    if rollback_dest; then
+      rm -rf "$dest_backup"
+    else
+      safe_print "install.sh: rollback was incomplete; backups retained at" "$dest_backup" >&2
+    fi
+  elif [[ -n $dest_backup && -d $dest_backup ]]; then
+    rm -rf "$dest_backup"
+  fi
+  return "$rc"
+}
+trap cleanup_on_exit EXIT
+
 # Run from a checkout that is itself the installed folder (cloned straight
 # into the plugins directory), there is nothing to copy; just make sure every
-# runtime file is there, is no symlink, and is owned and writable only by you.
+# runtime file and its ancestor chain are real, owned, and writable only by you.
 if [[ $src -ef $dest ]]; then
-  catalogs=("$dest"/i18n/*.json)
-  indicator_paths=("${indicator_files[@]/#/indicator/}")
-  for f in . i18n scripts indicator manifest.json Service.qml BarWidget.qml ClipIcon.qml LICENSE \
-      "${catalogs[@]#"$dest/"}" scripts/record.sh "${indicator_paths[@]}"; do
-    p="$dest/$f"
-    if [[ $f == . || $f == i18n || $f == scripts || $f == indicator ]]; then
-      kind=directory; [[ -d $p ]] && ok=1 || ok=0
-    else
-      kind="regular file"; [[ -f $p && -r $p ]] && ok=1 || ok=0
-    fi
-    read -r owner perms < <(stat -c '%u %a' -- "$p" 2>/dev/null || echo "- 0")
-    if [[ -L $p || $ok != 1 || $owner != "$(id -u)" ]] || (( 8#$perms & 8#022 )); then
-      echo "Refusing to install: $p must be a $kind owned by you and writable only by you" >&2
-      exit 1
-    fi
-  done
-else
-  # Copy files atomically into real, user-owned directories (never following
-  # symlinks at the destination).
-  python3 -I - "$src" "$dest" "${indicator_files[@]}" <<'PY'
-import glob, os, stat, sys, tempfile
+  python3 -I - "$dest" "${indicator_files[@]}" <<'PY'
+import glob, os, stat, sys, unicodedata
 
-src, dest = sys.argv[1:3]
-indicator_files = sys.argv[3:]
+dest = os.path.abspath(sys.argv[1])
+indicator_files = sys.argv[2:]
 uid = os.getuid()
 
-def fail(message):
-    sys.exit("Refusing to install: " + message)
+def term_safe(v):
+    return "".join(f"\\x{ord(c):02x}" if ord(c) < 32 or ord(c) == 127 or 0x80 <= ord(c) <= 0x9F else (f"\\u{ord(c):04x}" if unicodedata.category(c) == "Cf" else c) for c in str(v))
 
-def ensure_safe_dir(path):
-    if os.path.lexists(path):
-        st = os.lstat(path)
-        if not stat.S_ISDIR(st.st_mode) or st.st_uid != uid or st.st_mode & 0o022:
-            fail(path + " must be a real directory owned by you and writable only by you")
-    else:
-        os.mkdir(path, 0o755)
+def fail(msg):
+    sys.exit("Refusing to install: " + term_safe(msg))
 
-def copy_atomic(src_path, dst_path, file_mode):
-    st_src = os.lstat(src_path)
-    if not stat.S_ISREG(st_src.st_mode):
-        fail(src_path + " is not a regular file")
-    if os.path.lexists(dst_path):
-        st_dst = os.lstat(dst_path)
-        if not stat.S_ISREG(st_dst.st_mode) or st_dst.st_uid != uid or st_dst.st_mode & 0o022:
-            fail(dst_path + " must be a regular file owned by you and writable only by you")
-    with open(src_path, "rb") as f:
-        data = f.read()
-    fd, tmp = tempfile.mkstemp(prefix=".audio-clip-", dir=os.path.dirname(dst_path))
+def check_ancestors(path):
+    cur = os.path.dirname(path)
+    while True:
+        st = os.lstat(cur)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid not in (0, uid):
+            fail(cur + " must be a real trusted directory")
+        if (st.st_mode & 0o022) and not (st.st_uid == 0 and (st.st_mode & stat.S_ISVTX)):
+            fail(cur + " must not be writable by others")
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+
+check_ancestors(dest)
+for rel in (".", "i18n", "scripts", "indicator"):
+    p = os.path.join(dest, rel) if rel != "." else dest
+    st = os.lstat(p)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != uid or st.st_mode & 0o022:
+        fail(p + " must be a directory owned by you and writable only by you")
+
+catalogs = sorted(glob.glob(os.path.join(dest, "i18n", "*.json")))
+required = [
+    os.path.join(dest, f) for f in ("manifest.json", "Service.qml", "BarWidget.qml", "ClipIcon.qml", "LICENSE")
+] + catalogs + [os.path.join(dest, "scripts", "record.sh")] + [
+    os.path.join(dest, "indicator", f) for f in indicator_files
+]
+for p in required:
     try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(data)
-        os.chmod(tmp, file_mode)
-        os.replace(tmp, dst_path)
+        st = os.lstat(p)
+    except OSError:
+        fail(p + " is missing")
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != uid or st.st_mode & 0o022 or not os.access(p, os.R_OK):
+        fail(p + " must be a regular file owned by you and writable only by you")
+PY
+else
+  dest_backup="$(mktemp -d)"
+  chmod 0700 "$dest_backup"
+  # Copy files transactionally into real, ancestor-verified user-owned
+  # directories (never following symlinks at the destination).
+  python3 -I - "$src" "$dest" "$dest_backup" "${indicator_files[@]}" <<'PY'
+import glob, hashlib, json, os, secrets, signal, stat, sys, unicodedata
+
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+
+src, dest, backup_dir = sys.argv[1:4]
+indicator_files = sys.argv[4:]
+uid = os.getuid()
+LIMIT = 4 * 1024 * 1024
+
+def term_safe(v):
+    return "".join(f"\\x{ord(c):02x}" if ord(c) < 32 or ord(c) == 127 or 0x80 <= ord(c) <= 0x9F else (f"\\u{ord(c):04x}" if unicodedata.category(c) == "Cf" else c) for c in str(v))
+
+def fail(message):
+    sys.exit("Refusing to install: " + term_safe(message))
+
+pinned = {}
+created_dirs = []
+
+def pin_dir(path, create=False):
+    norm = os.path.abspath(path)
+    if norm in pinned:
+        return pinned[norm]
+    parts = [p for p in norm.split("/") if p]
+    cur_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    cur_path = ""
+    try:
+        for idx, part in enumerate(parts):
+            cur_path = cur_path + "/" + part
+            is_last = idx == len(parts) - 1
+            try:
+                next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=cur_fd)
+            except FileNotFoundError:
+                if not create:
+                    fail(cur_path + " is missing")
+                os.mkdir(part, 0o755, dir_fd=cur_fd)
+                created_dirs.append(cur_path)
+                next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=cur_fd)
+            except OSError as exc:
+                fail(cur_path + " is not a safe directory: " + str(exc))
+            os.close(cur_fd)
+            cur_fd = next_fd
+            st = os.fstat(cur_fd)
+            if is_last:
+                if not stat.S_ISDIR(st.st_mode) or st.st_uid != uid or (st.st_mode & 0o022):
+                    fail(cur_path + " must be a real directory owned by you and writable only by you")
+            else:
+                if not stat.S_ISDIR(st.st_mode) or st.st_uid not in (0, uid):
+                    fail(cur_path + " must be a real trusted directory")
+                if (st.st_mode & 0o022) and not (st.st_uid == 0 and (st.st_mode & stat.S_ISVTX)):
+                    fail(cur_path + " must not be writable by others")
+        pinned[norm] = cur_fd
+        cur_fd = -1
+        return pinned[norm]
+    finally:
+        if cur_fd >= 0:
+            os.close(cur_fd)
+
+def read_bounded_regular(path, dir_fd=None, require_owned=False):
+    fd = -1
+    try:
+        if dir_fd is not None:
+            fd = os.open(os.path.basename(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dir_fd)
+        else:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            fail(path + " is not a regular file")
+        if require_owned and (st.st_uid != uid or st.st_mode & 0o022):
+            fail(path + " must be a regular file owned by you and writable only by you")
+        with os.fdopen(fd, "rb") as f:
+            fd = -1
+            data = f.read(LIMIT + 1)
+    except OSError as exc:
+        fail(path + " could not be read: " + str(exc))
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(data) > LIMIT:
+        fail(path + " exceeds size limit")
+    fp = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, hashlib.sha256(data).hexdigest())
+    return data, stat.S_IMODE(st.st_mode), fp
+
+try:
+    pin_dir(os.path.dirname(os.path.abspath(dest)), create=True)
+    pin_dir(dest, create=True)
+    for sub in ("i18n", "scripts", "indicator"):
+        pin_dir(os.path.join(dest, sub), create=True)
+
+    copy_specs = [
+        (os.path.join(src, fname), os.path.join(dest, fname), 0o644)
+        for fname in ("manifest.json", "Service.qml", "BarWidget.qml", "ClipIcon.qml", "LICENSE")
+    ] + [
+        (path, os.path.join(dest, "i18n", os.path.basename(path)), 0o644)
+        for path in sorted(glob.glob(os.path.join(src, "i18n", "*.json")))
+    ] + [
+        (os.path.join(src, "indicator", fname), os.path.join(dest, "indicator", fname), 0o644)
+        for fname in indicator_files
+    ] + [
+        (os.path.join(src, "scripts", "record.sh"), os.path.join(dest, "scripts", "record.sh"), 0o755)
+    ]
+
+    plan = []
+    for src_path, dst_path, file_mode in copy_specs:
+        data, _, _ = read_bounded_regular(src_path, require_owned=False)
+        dfd = pin_dir(os.path.dirname(dst_path), create=False)
+        name = os.path.basename(dst_path)
+        existed = True
+        try:
+            os.lstat(name, dir_fd=dfd)
+        except FileNotFoundError:
+            existed = False
+        orig_data, orig_mode, orig_fp = (None, None, None)
+        target_mode = file_mode
+        if existed:
+            orig_data, orig_mode, orig_fp = read_bounded_regular(dst_path, dir_fd=dfd, require_owned=True)
+            # Preserve existing restrictive user permissions while ensuring
+            # executable scripts remain runnable by the owner.
+            target_mode = (orig_mode | (0o100 if (file_mode & 0o100) else 0)) & ~0o022
+        plan.append({
+            "dst": dst_path,
+            "dfd": dfd,
+            "name": name,
+            "data": data,
+            "mode": target_mode,
+            "existed": existed,
+            "orig_data": orig_data,
+            "orig_mode": orig_mode,
+            "orig_fp": orig_fp,
+            "sha": hashlib.sha256(data).hexdigest(),
+            "tmp": None,
+        })
+
+    applied = []
+    try:
+        for idx, entry in enumerate(plan):
+            tmp = ".audio-clip-" + secrets.token_hex(8)
+            tfd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=entry["dfd"])
+            try:
+                os.fchmod(tfd, entry["mode"])
+                with os.fdopen(tfd, "wb") as f:
+                    tfd = -1
+                    f.write(entry["data"])
+                    f.flush()
+            except BaseException:
+                if tfd >= 0: os.close(tfd)
+                try: os.unlink(tmp, dir_fd=entry["dfd"])
+                except OSError: pass
+                raise
+            entry["tmp"] = tmp
+            if entry["existed"]:
+                bk = os.path.join(backup_dir, f"{idx}.bak")
+                with open(bk, "wb") as f:
+                    f.write(entry["orig_data"])
+                entry["backup"] = bk
+        # Write rollback manifest BEFORE the first os.replace so even an abrupt
+        # interruption mid-copy leaves the EXIT trap able to roll back applied
+        # files (rollback verifies SHA match, so unapplied entries are skipped).
+        manifest = {
+            "created_dirs": created_dirs,
+            "files": [
+                {"dst": e["dst"], "existed": e["existed"], "orig_mode": e["orig_mode"],
+                 "orig_sha": e["orig_fp"][4] if e["orig_fp"] else None,
+                 "backup": e.get("backup"), "sha": e["sha"]}
+                for e in plan
+            ],
+        }
+        with open(os.path.join(backup_dir, "manifest.json"), "w", encoding="utf-8") as f:
+            json.dump(manifest, f)
+            f.flush()
+        for entry in plan:
+            if entry["existed"]:
+                _, _, cur_fp = read_bounded_regular(entry["dst"], dir_fd=entry["dfd"], require_owned=True)
+                if cur_fp != entry["orig_fp"]:
+                    fail(entry["dst"] + " changed concurrently during installation")
+            else:
+                try:
+                    os.lstat(entry["name"], dir_fd=entry["dfd"])
+                    fail(entry["dst"] + " appeared concurrently during installation")
+                except FileNotFoundError:
+                    pass
+            os.replace(entry["tmp"], entry["name"], src_dir_fd=entry["dfd"], dst_dir_fd=entry["dfd"])
+            entry["tmp"] = None
+            applied.append(entry)
     except BaseException:
-        os.unlink(tmp)
+        for entry in plan:
+            if entry["tmp"]:
+                try: os.unlink(entry["tmp"], dir_fd=entry["dfd"])
+                except OSError: pass
+        inner_ok = True
+        for entry in reversed(applied):
+            try:
+                cur_data, _, _ = read_bounded_regular(entry["dst"], dir_fd=entry["dfd"], require_owned=True)
+                if hashlib.sha256(cur_data).hexdigest() != entry["sha"]:
+                    inner_ok = False
+                    continue
+                if entry["existed"]:
+                    tmp = ".audio-clip-rb-" + secrets.token_hex(8)
+                    tfd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=entry["dfd"])
+                    try:
+                        os.fchmod(tfd, entry["orig_mode"])
+                        with os.fdopen(tfd, "wb") as f:
+                            tfd = -1
+                            f.write(entry["orig_data"])
+                            f.flush()
+                        os.replace(tmp, entry["name"], src_dir_fd=entry["dfd"], dst_dir_fd=entry["dfd"])
+                    except BaseException:
+                        if tfd >= 0: os.close(tfd)
+                        try: os.unlink(tmp, dir_fd=entry["dfd"])
+                        except OSError: pass
+                        inner_ok = False
+                else:
+                    os.unlink(entry["name"], dir_fd=entry["dfd"])
+            except (OSError, SystemExit):
+                inner_ok = False
+        if inner_ok:
+            for d in reversed(created_dirs):
+                try: os.rmdir(d)
+                except OSError: pass
+            try: os.unlink(os.path.join(backup_dir, "manifest.json"))
+            except OSError: pass
         raise
-
-ensure_safe_dir(os.path.dirname(dest))
-ensure_safe_dir(dest)
-for sub in ("i18n", "scripts", "indicator"):
-    ensure_safe_dir(os.path.join(dest, sub))
-
-for fname in ("manifest.json", "Service.qml", "BarWidget.qml", "ClipIcon.qml", "LICENSE"):
-    copy_atomic(os.path.join(src, fname), os.path.join(dest, fname), 0o644)
-for path in sorted(glob.glob(os.path.join(src, "i18n", "*.json"))):
-    copy_atomic(path, os.path.join(dest, "i18n", os.path.basename(path)), 0o644)
-for fname in indicator_files:
-    copy_atomic(os.path.join(src, "indicator", fname), os.path.join(dest, "indicator", fname), 0o644)
-copy_atomic(os.path.join(src, "scripts", "record.sh"), os.path.join(dest, "scripts", "record.sh"), 0o755)
+finally:
+    for dfd in pinned.values():
+        try: os.close(dfd)
+        except OSError: pass
 PY
 fi
 
 # A first install is a new folder the shell may not have scanned yet.
-omarchy-shell shell rescanPlugins >/dev/null
+timeout -k 1 30 omarchy-shell shell rescanPlugins >/dev/null
 
 if [[ $mode == indicator ]]; then
   indicator_edit apply "$shell_sha"
@@ -899,9 +1303,33 @@ else
   active_indicator_clone="$(python3 -I -c '
 import json, os, re, stat, sys
 shell_json, plugins_dir = sys.argv[1:3]
-try:
-    config = json.load(open(shell_json))
-except (OSError, ValueError):
+def read_reg(path, limit=4 * 1024 * 1024):
+    fd = -1
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        with os.fdopen(fd, "rb") as f:
+            fd = -1
+            data = f.read(limit + 1)
+        return data if len(data) <= limit else None
+    except OSError:
+        return None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+if os.path.lexists(shell_json):
+    raw = read_reg(shell_json)
+    if raw is None:
+        sys.exit("Refusing to install: shell.json could not be read safely")
+    try:
+        config = json.loads(raw)
+    except ValueError:
+        sys.exit("Refusing to install: shell.json is not valid JSON")
+    if not isinstance(config, dict):
+        sys.exit("Refusing to install: shell.json is not a JSON object")
+else:
     config = {}
 layout = config.get("bar", {}).get("layout", {})
 disabled = set(config.get("disabledPlugins", [])) if isinstance(config.get("disabledPlugins"), list) else set()
@@ -932,11 +1360,10 @@ if isinstance(layout, dict):
                     print(eid)
                     sys.exit(0)
                 continue
-            qml_path = os.path.join(plugins_dir, eid, "Indicators.qml")
-            try:
-                text = open(qml_path, "r", encoding="utf-8").read(1024 * 1024)
-            except OSError:
+            qml_raw = read_reg(os.path.join(plugins_dir, eid, "Indicators.qml"), 1024 * 1024)
+            if qml_raw is None:
                 continue
+            text = qml_raw.decode("utf-8", errors="replace")
             m = re.search(r"defaultIndicatorEntries: \[([^\]]*)\]", text)
             if m and "AudioClip" in re.findall(r"\"([A-Za-z][A-Za-z0-9_]*)\"", m.group(1)):
                 print(eid)
@@ -946,27 +1373,54 @@ if isinstance(layout, dict):
     echo "AudioClip is already active in $active_indicator_clone; skipping standalone button placement."
     echo "Run './install.sh --indicator' to update $active_indicator_clone, or 'omarchy plugin enable omarchy.indicators' first to switch back to the standalone button."
   else
-    # Placed on the bar already?
-    placed="$(python3 -I -c '
-import json, sys
-try:
-    layout = json.load(open(sys.argv[2])).get("bar", {}).get("layout", {})
-except (OSError, ValueError):
+    # Placed on the bar already? Also check whether omarchy.indicators is on
+    # the bar from the same bounded O_NOFOLLOW snapshot.
+    bar_state="$(python3 -I -c '
+import json, os, stat, sys
+fd = -1
+if os.path.lexists(sys.argv[2]):
+    try:
+        fd = os.open(sys.argv[2], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            sys.exit("Refusing to install: shell.json is not a regular file")
+        with os.fdopen(fd, "rb") as f:
+            fd = -1
+            data = f.read(4 * 1024 * 1024 + 1)
+        if len(data) > 4 * 1024 * 1024:
+            sys.exit("Refusing to install: shell.json exceeds size limit")
+        parsed = json.loads(data)
+        if not isinstance(parsed, dict):
+            sys.exit("Refusing to install: shell.json is not a JSON object")
+        layout = parsed.get("bar", {}).get("layout", {})
+    except (OSError, ValueError) as exc:
+        sys.exit("Refusing to install: shell.json could not be read: " + str(exc))
+    finally:
+        if fd >= 0:
+            os.close(fd)
+else:
     layout = {}
-print(any(isinstance(e, dict) and e.get("id") == sys.argv[1] or e == sys.argv[1]
-          for items in layout.values() if isinstance(items, list) for e in items))
+def has_id(target):
+    return any((isinstance(e, dict) and e.get("id") == target) or e == target
+               for items in layout.values() if isinstance(items, list) for e in items)
+print("1" if has_id(sys.argv[1]) else "0", "1" if has_id("omarchy.indicators") else "0")
 ' "$id" "$HOME/.config/omarchy/shell.json")"
-    if [[ $placed != True ]]; then
+    read -r placed has_indicators <<<"$bar_state"
+    if [[ $placed != 1 ]]; then
       if (($#)); then
-        omarchy plugin enable "$id" "$@" || omarchy bar put "$id" "$@"
+        timeout -k 1 30 omarchy plugin enable "$id" "$@" || timeout -k 1 30 omarchy bar put "$id" "$@"
+        install_succeeded=1
       else
-        omarchy plugin enable "$id" --section centerBegin || omarchy bar put "$id" --section centerBegin
-        if grep -q '"omarchy.indicators"' "$HOME/.config/omarchy/shell.json" 2>/dev/null; then
-          omarchy bar move "$id" --after omarchy.indicators
+        timeout -k 1 30 omarchy plugin enable "$id" --section centerBegin || timeout -k 1 30 omarchy bar put "$id" --section centerBegin
+        install_succeeded=1
+        if [[ $has_indicators == 1 ]]; then
+          timeout -k 1 30 omarchy bar move "$id" --after omarchy.indicators || \
+            echo "Warning: could not reposition $id next to omarchy.indicators; plugin is still enabled." >&2
         fi
       fi
     fi
   fi
 fi
 
-echo "Installed $id to $dest"
+install_succeeded=1
+safe_print "Installed" "$id" "to" "$dest"

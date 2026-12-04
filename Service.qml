@@ -105,9 +105,15 @@ Item {
     else start()
   }
 
-  // One at a time: repeated clicks or IPC calls never pile up openers.
+  property double lastOpenFolderAt: 0
+
+  // One at a time plus a short cooldown so repeated clicks or IPC calls cannot
+  // pile up desktop openers.
   function openFolder() {
-    if (!folderOpener.running) folderOpener.running = true
+    var now = Date.now()
+    if (folderOpener.running || now - root.lastOpenFolderAt < 3000) return
+    root.lastOpenFolderAt = now
+    folderOpener.running = true
   }
 
   function fileName(path) {
@@ -131,10 +137,30 @@ Item {
       : Commons.I18n.formatNumber(m) + ":" + pad(s)
   }
 
+  // Bounded single-flight notification queue so repeated failed starts cannot
+  // accumulate detached subprocesses.
+  property var notifyQueue: []
+
+  function startNextNotify() {
+    if (notifyProc.running || root.notifyQueue.length === 0) return
+    var next = root.notifyQueue[0]
+    root.notifyQueue = root.notifyQueue.slice(1)
+    notifyProc.command = ["bash", "-c", "timeout -k 1 \"$1\" \"${@:2}\"; rc=$?; exit $rc", "bash", "5"].concat(next)
+    notifyProc.sawExit = false
+    notifyProc.running = true
+    if (!notifyProc.running && !notifyProc.sawExit) {
+      notifyProc.sawExit = true
+      if (root.notifyQueue.length > 0) Qt.callLater(root.startNextNotify)
+    }
+  }
+
   function notify(headline, body, urgency, actions) {
     var argv = ["omarchy-notification-send", "--app-name", "Audio Clip Recorder",
-      "-u", urgency, "-g", "󰎆", headline, body]
-    Quickshell.execDetached(argv.concat(actions || []))
+      "-u", urgency, "-g", "󰎆", headline, body].concat(actions || [])
+    var q = root.notifyQueue.slice(-3)
+    q.push(argv)
+    root.notifyQueue = q
+    root.startNextNotify()
   }
 
   function finished(exitCode) {
@@ -152,8 +178,10 @@ Item {
     checker.path = path
     checker.seconds = seconds
     checker.hitLimit = exitCode === 124
-    // 137: timeout killed a recorder that ignored the stop signal.
-    checker.forced = root.forced || exitCode === 137
+    // 124 = hit max duration, 130 = SIGINT stop, 143 = SIGTERM stop.
+    // Any other non-zero exit (137 SIGKILL, crash, ENOSPC) means the clip may
+    // be cut short and should warn the user instead of announcing a clean save.
+    checker.forced = root.forced || (exitCode !== 0 && exitCode !== 124 && exitCode !== 130 && exitCode !== 143)
     checker.running = true
   }
 
@@ -165,7 +193,7 @@ Item {
     property real seconds: 0
     property bool hitLimit: false
     property bool forced: false
-    command: ["timeout", "-k", "1", "2", "stat", "-c", "%s", "--", path]
+    command: ["bash", "-c", "timeout -k 1 2 stat -c %s -- \"$1\"; rc=$?; exit $rc", "bash", path]
     // stat prints one number; nothing more can arrive.
     stdout: StdioCollector { id: sizeOut }
     onExited: function(exitCode) {
@@ -188,7 +216,10 @@ Item {
         ])
       } else {
         // record.sh deletes the clip only if it is one of its own and empty.
-        Quickshell.execDetached(["timeout", "-k", "1", "5", "bash", root.script, "discard", checker.path])
+        if (!discardProc.running) {
+          discardProc.command = ["bash", "-c", "timeout -k 1 5 bash \"$1\" discard \"$2\"; rc=$?; exit $rc", "bash", root.script, checker.path]
+          discardProc.running = true
+        }
         root.notify(strings.t("notify.failed"), strings.t("error.empty"), "normal")
       }
     }
@@ -196,8 +227,9 @@ Item {
 
   Process {
     id: recorder
-    // The parent-death signal covers record.sh from its first line, so a shell
-    // that goes away during setup never leaves a recording behind.
+    // record.sh runs pw-record under a detached-session supervisor watching a
+    // control pipe, so even an abrupt SIGKILL on unload closes the recording
+    // cleanly and escalates to SIGKILL after 5 s if pw-record ignores SIGINT.
     command: ["setpriv", "--pdeathsig", "TERM", "bash", root.script, "record", String(root.maxSeconds)]
     // The only stdout line is the new clip's path. Anything else is ignored,
     // and a line too long to be a path is never kept.
@@ -218,7 +250,7 @@ Item {
   Process {
     id: indicatorRefreshProc
     property bool sawExit: false
-    command: ["timeout", "-k", "1", "5", "omarchy-shell", "-q", "audio-clip-recorder.indicator", "refresh"]
+    command: ["bash", "-c", "timeout -k 1 5 omarchy-shell -q audio-clip-recorder.indicator refresh; rc=$?; exit $rc"]
     onRunningChanged: {
       if (running) {
         sawExit = false
@@ -259,23 +291,42 @@ Item {
     }
   }
 
-  // Opens the clips folder. No deadline: the file manager it starts may be
-  // its child, and a deadline would close it again. At most one runs.
+  Process {
+    id: notifyProc
+    property bool sawExit: false
+    onRunningChanged: {
+      if (running) sawExit = false
+      else if (!sawExit) {
+        sawExit = true
+        if (root.notifyQueue.length > 0) Qt.callLater(root.startNextNotify)
+      }
+    }
+    onExited: function() {
+      sawExit = true
+      if (root.notifyQueue.length > 0) Qt.callLater(root.startNextNotify)
+    }
+  }
+
+  Process {
+    id: discardProc
+  }
+
+  // Opens the clips folder. Wrapped in bash + timeout so even if Quickshell
+  // SIGKILLs the direct child on component unload, timeout still runs to its
+  // 5 s deadline and terminates any stalled opener process group.
   Process {
     id: folderOpener
-    command: ["bash", root.script, "open-folder"]
+    command: ["bash", "-c", "timeout -k 1 5 bash \"$1\" open-folder; rc=$?; exit $rc", "bash", root.script]
   }
 
   Timer {
     id: killTimer
     interval: root.stopGraceMs
-    // record.sh execs into timeout, which leads its own process group, so
-    // this reaches pw-record too.
+    // record.sh runs pw-record under a detached-session supervisor watching a
+    // control pipe; SIGKILLing record.sh closes the pipe and triggers the
+    // supervisor's SIGINT -> SIGKILL escalation if pw-record is still stuck.
     onTriggered: {
       root.forced = true
-      if (recorder.running && recorder.processId > 1)
-        Quickshell.execDetached(["kill", "-KILL", "--", "-" + recorder.processId])
-      // Still in record.sh's setup, before timeout leads a group of its own.
       if (recorder.running) recorder.signal(9)
     }
   }

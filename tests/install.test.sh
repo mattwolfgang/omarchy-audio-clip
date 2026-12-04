@@ -501,6 +501,8 @@ assert "active: recording || stateUnknown" in ind
 assert "retryTimer.restart()" in ind
 assert 'else if (exitCode === 0 && text === "idle")' in ind
 assert "function handleStateFailure()" in ind
+assert "id: reconcileTimer" in ind
+assert "running: !root.stateUnknown" in ind
 assert "indicatorRefreshRetry" in svc
 assert "indicatorRefreshProc" in svc
 PY

@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.mattwolfgang.audio-clip-recorder",
   "name": "Audio Clip Recorder",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "author": "Matt Wolfgang",
   "license": "MIT",
   "description": "A bar button and keybinding that start and stop recording an audio clip from your microphone. Clips are saved as WAV files in ~/Music/Clips, with the elapsed time shown in the bar while recording.",

@@ -112,12 +112,42 @@ check "discard refuses other files" '[[ -e $work/clips/notes.txt ]]'
 bash "$script" discard "$work/clips/../elsewhere.wav" 2>/dev/null
 check "discard refuses paths outside the folder" '[[ -e $work/elsewhere.wav ]]'
 
-# A folder others can write to, or a name with a newline, is refused.
+# A folder others can write to, a writable/symlinked ancestor, or a name with a newline is refused.
 mkdir -p "$work/shared" && chmod 777 "$work/shared"
 OMARCHY_AUDIO_CLIP_DIR="$work/shared" bash "$script" folder >/dev/null 2>&1
 check "world-writable folder refused (exit 4)" '[[ $? -eq 4 ]]'
+OMARCHY_AUDIO_CLIP_DIR="$work/shared/nested" bash "$script" folder >/dev/null 2>&1
+check "world-writable ancestor refused before mkdir (exit 4)" '[[ $? -eq 4 && ! -e "$work/shared/nested" ]]'
+OMARCHY_AUDIO_CLIP_DIR="$work/link/nested" bash "$script" folder >/dev/null 2>&1
+check "symlinked ancestor refused before mkdir (exit 4)" '[[ $? -eq 4 && ! -e "$work/real/nested" ]]'
 OMARCHY_AUDIO_CLIP_DIR="$work/new"$'\n'"line" bash "$script" folder >/dev/null 2>&1
 check "folder name with newline refused (exit 4)" '[[ $? -eq 4 && ! -e $work/new ]]'
+
+# Abrupt SIGKILL of record.sh still terminates a stubborn pw-record that ignores SIGINT/SIGTERM.
+cat >"$work/bin/pw-record" <<'EOF'
+#!/usr/bin/env bash
+for last; do :; done
+echo "$$" >"$(dirname "$0")/../stubborn.pid"
+head -c 128 /dev/zero >"$last"
+trap '' INT TERM
+while :; do sleep 0.05; done
+EOF
+chmod +x "$work/bin/pw-record"
+bash "$script" record 60 >"$work/out-kill" 2>/dev/null &
+kpid=$!
+for _ in $(seq 50); do [[ -s "$work/stubborn.pid" ]] && break; sleep 0.05; done
+spid=$(cat "$work/stubborn.pid" 2>/dev/null || echo "")
+kill -KILL "$kpid" 2>/dev/null || true
+wait "$kpid" 2>/dev/null || true
+alive=1
+for _ in $(seq 70); do
+  if [[ -n $spid ]] && ! kill -0 "$spid" 2>/dev/null; then
+    alive=0
+    break
+  fi
+  sleep 0.1
+done
+check "abrupt SIGKILL of record.sh still terminates stubborn pw-record" '[[ -n $spid && $alive -eq 0 ]]'
 
 # Missing pw-record.
 rm "$work/bin/pw-record"
